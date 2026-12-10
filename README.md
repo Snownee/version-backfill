@@ -328,6 +328,9 @@ python -m unittest discover -s tests -t . -v
 The suite uses only `unittest` and `unittest.mock` — no network, no fixtures to install.
 CI runs it on Python 3.9–3.14, on Linux and Windows.
 
+Newer than this file is the [changelog](CHANGELOG.md): it records what changed in each
+version, including the **breaking** CLI changes between them.
+
 Bug reports and pull requests are welcome at
 [github.com/Snownee/version_backfill](https://github.com/Snownee/version_backfill/issues).
 Please run the test suite (and keep it green) before opening a PR.

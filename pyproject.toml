@@ -28,7 +28,7 @@ version-backfill = "version_backfill.cli:main"
 Homepage = "https://github.com/Snownee/version_backfill"
 Repository = "https://github.com/Snownee/version_backfill"
 Issues = "https://github.com/Snownee/version_backfill/issues"
-Changelog = "https://github.com/Snownee/version_backfill/commits/main"
+Changelog = "https://github.com/Snownee/version_backfill/blob/main/CHANGELOG.md"
 
 [tool.setuptools.dynamic]
 version = { attr = "version_backfill._version.__version__" }
