@@ -122,6 +122,8 @@ class Report:
     source: str = ""
     targets: list[str] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
+    #: 项目/发布筛选条件；`--undo` 不筛项目，所以那里是 None。
+    filters: dict[str, Any] | None = None
     truncated: dict[str, int] | None = None
     warnings: list[str] = field(default_factory=list)
     platforms: list[PlatformReport] = field(default_factory=list)
@@ -183,6 +185,7 @@ class Report:
             "source": self.source or None,
             "targets": list(self.targets),
             "sources": list(self.sources),
+            "filters": dict(self.filters) if self.filters is not None else None,
             "truncated": dict(self.truncated) if self.truncated else None,
             "warnings": list(self.warnings),
             "totals": totals,

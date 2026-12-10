@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 
 from tests.fakes import MemoryAdapter
 
@@ -40,6 +41,25 @@ def _candidate(release_id: str, project_id: str = "p1") -> Candidate:
         planned=("1.21.3", "1.21.4"),
         payload={"game_versions": ["1.21.3", "1.21.4"]},
         revert={"game_versions": ["1.21.3"]},
+    )
+
+
+def _project(
+    project_id: str,
+    slug: str,
+    title: str,
+    downloads: int | None = None,
+    updated=None,
+) -> Project:
+    return Project(
+        platform="memory",
+        id=project_id,
+        slug=slug,
+        title=title,
+        url=f"https://example.test/{slug}",
+        kind="mod",
+        downloads=downloads,
+        updated=updated,
     )
 
 
@@ -238,6 +258,142 @@ class CommandValidationsTests(unittest.TestCase):
         self.assertEqual(MemoryAdapter.writes, [])
 
 
+class ProjectFilterTests(unittest.TestCase):
+    """--project / --exclude-project 走完整条链路：过滤、计数、打错字。"""
+
+    def setUp(self) -> None:
+        self._snapshot = dict(registry._REGISTRY)
+        registry.register(MemoryAdapter)
+        self.addCleanup(self._restore)
+        MemoryAdapter.reset()
+        i18n.set_language("en")
+        MemoryAdapter.projects_data = [
+            _project("p1", "demo", "Demo"),
+            _project("p2", "other", "Other"),
+        ]
+        MemoryAdapter.candidates_data = {
+            "p1": [_candidate("r1", "p1")],
+            "p2": [_candidate("r2", "p2")],
+        }
+        MemoryAdapter.server = {
+            ("p1", "r1"): ["1.21.3"],
+            ("p2", "r2"): ["1.21.3"],
+        }
+
+    def _restore(self) -> None:
+        registry._REGISTRY.clear()
+        registry._REGISTRY.update(self._snapshot)
+        i18n.set_language("en")
+
+    def _run(self, argv) -> tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                code = main(argv)
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _argv(self, *extra) -> list[str]:
+        return [
+            "--target",
+            "1.21.4",
+            "--source",
+            "1.21.3",
+            "--platform",
+            "memory",
+            "--dry-run",
+            "--lang",
+            "en",
+            "--no-log",
+            *extra,
+        ]
+
+    def test_only_the_named_project_is_scanned(self) -> None:
+        code, out, err = self._run(self._argv("--project", "other"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("r2", out)
+        self.assertNotIn("r1", out)
+        # 过滤后的数量要打出来，否则用户会以为项目丢了。
+        self.assertIn("1 of 2 project(s) selected", out)
+
+    def test_excluded_projects_are_not_scanned(self) -> None:
+        code, out, err = self._run(self._argv("--exclude-project", "demo"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("r2", out)
+        self.assertNotIn("r1", out)
+
+    def test_titles_match_case_insensitively(self) -> None:
+        code, out, err = self._run(self._argv("--project", "OTHER"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("r2", out)
+        self.assertNotIn("r1", out)
+
+    def test_a_typo_exits_2_before_anything_is_written(self) -> None:
+        # 不加 --dry-run，这样如果筛选没拦住，写入就会真的发生。
+        code, _, err = self._run(
+            [
+                "--target",
+                "1.21.4",
+                "--source",
+                "1.21.3",
+                "--platform",
+                "memory",
+                "--lang",
+                "en",
+                "--no-log",
+                "--yes",
+                "--project",
+                "nope",
+            ]
+        )
+        self.assertEqual(code, 2, err)
+        self.assertIn("no project matches", err)
+        self.assertEqual(MemoryAdapter.writes, [])
+
+    def test_a_filter_for_an_unprocessed_platform_exits_2(self) -> None:
+        code, _, err = self._run(self._argv("--project", "curseforge:demo"))
+        self.assertEqual(code, 2, err)
+        self.assertIn("does not process", err)
+
+    def test_min_downloads_filters_projects(self) -> None:
+        MemoryAdapter.projects_data = [
+            _project("p1", "demo", "Demo", downloads=10),
+            _project("p2", "other", "Other", downloads=5_000),
+        ]
+        code, out, err = self._run(self._argv("--min-downloads", "1000"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("r2", out)
+        self.assertNotIn("r1", out)
+        self.assertIn("1 of 2 project(s) selected", out)
+
+    def test_the_updated_window_filters_projects(self) -> None:
+        MemoryAdapter.projects_data = [
+            _project(
+                "p1", "demo", "Demo", updated=datetime(2026, 1, 1, tzinfo=timezone.utc)
+            ),
+            _project(
+                "p2",
+                "other",
+                "Other",
+                updated=datetime(2026, 9, 1, tzinfo=timezone.utc),
+            ),
+        ]
+        code, out, err = self._run(
+            self._argv("--updated-since", "2026-06-01", "--updated-until", "2026-12-01")
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("r2", out)
+        self.assertNotIn("r1", out)
+
+    def test_a_platform_that_cannot_provide_a_metric_is_a_usage_error(self) -> None:
+        # setUp 里的项目都没填下载量：整台平台给不出，不能当成“筛掉全部”。
+        code, _, err = self._run(self._argv("--min-downloads", "1000"))
+        self.assertEqual(code, 2, err)
+        self.assertIn("cannot filter by downloads", err)
+        self.assertEqual(MemoryAdapter.writes, [])
+
+
 class JsonOutputTests(unittest.TestCase):
     """--json 的契约：stdout 上只有一份 JSON，人类可读的东西全在 stderr。"""
 
@@ -344,6 +500,22 @@ class JsonOutputTests(unittest.TestCase):
         self.assertEqual(document["targets"], ["1.21.4"])
         # 命令行参数是 --source，但文档里是列表，所以键名保持复数 sources。
         self.assertEqual(document["sources"], ["1.21.3"])
+
+    def test_project_filters_are_echoed(self) -> None:
+        # 指标类筛选会随时间变化；条件本身必须进文档，事后才解释得清这一跑动了谁。
+        _, stdout, _ = self._run(self._argv("--dry-run", "--project", "demo"))
+        document = json.loads(stdout)
+        self.assertEqual(
+            document["filters"],
+            {
+                "project": ["demo"],
+                "exclude_project": [],
+                "min_downloads": None,
+                "updated_since": None,
+                "updated_until": None,
+                "version_types": [],
+            },
+        )
 
     def test_truncation_is_reported(self) -> None:
         _, stdout, stderr = self._run(self._argv("--dry-run", "--limit", "1"))

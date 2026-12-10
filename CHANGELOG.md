@@ -11,6 +11,55 @@ it.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-11
+
+### Added
+
+- `--project` and `--exclude-project`: scan only the projects you name (ID, slug or title,
+  case-insensitive; prefix with `modrinth:` / `curseforge:` to pin a platform, which an ID
+  needs). The filters compose with `--types`, and the number of projects kept is printed,
+  written to the operation log and echoed in `--json` as `filters`.
+  - A value that matches no project is a usage error (exit 2) before any candidate is
+    scanned, instead of a silent no-op; the same applies to `--exclude-project`, where a
+    typo would otherwise leave a project in the run.
+  - When a platform's project list cannot be loaded the filter cannot be verified there,
+    so that is a warning rather than a guessed error.
+- `--min-downloads N`: only scan projects whose platform total (`downloads` /
+  `totalDownloads`) is at least N.
+- `--updated-since WHEN` / `--updated-until WHEN`: only scan projects by **project last
+  activity** (Modrinth `updated`, CurseForge `lastUpdated`), as an inclusive range.
+  `WHEN` accepts `7d` / `2w` / `3mo` / `1y`, a date such as `2026-06-30` (an upper bound
+  covers the whole day), or an ISO timestamp. Relative values are resolved before the run
+  and the absolute window is logged, so a run stays reproducible.
+  - A platform that cannot supply the requested metric is a usage error (exit 2) instead
+    of silently scanning zero projects.
+- `--version-types release,beta,alpha`: only patch releases of the given channel
+  (Modrinth `version_type`, CurseForge `releaseType`).
+
+### Changed
+
+- **Breaking:** `--types` now accepts only the shared vocabulary — `mod`, `modpack`,
+  `resourcepack`, `shader`, `datapack` — or `all`, and is case-insensitive. A value used to
+  pass through to the platform unchanged, so a platform class slug such as `mc-mods` was
+  accepted; an unknown value is now a usage error (exit 2) instead of silently selecting
+  no projects.
+- `--undo` rejects `--project` / `--exclude-project` / `--min-downloads` / `--updated-*` /
+  `--version-types` (exit 2), the same way it already rejects `--target` / `--source`: a
+  restore replays what the log recorded.
+- The `--json` document's `filters` object now also reports `min_downloads`,
+  `updated_since` / `updated_until` (resolved to absolute UTC instants) and
+  `version_types`.
+- The adapter interface: `Project` carries `downloads` and `updated` (filled by both built
+  in adapters), and `Query` carries `version_types`, so the shared layer can filter by
+  metrics and channel without knowing platform fields.
+- The `--json` document gained a `filters` key (the project filter as given; `null` for
+  `--undo`, which never selects projects).
+
+### Fixed
+
+- `--types datapack` now maps to CurseForge's `data-packs` class. It previously matched
+  nothing there, because the vocabulary is Modrinth's and the platform slug differs.
+
 ## [0.7.0] - 2026-12-11
 
 ### Changed

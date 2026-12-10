@@ -16,7 +16,14 @@ from typing import Any, Iterable, Mapping
 from ..http import ApiError, post_multipart, request_json
 from ..i18n import t
 from ..models import Candidate, Project, Query, Release
-from ..util import dedupe, read_token_file, resolve_token, split_values
+from ..util import (
+    as_int,
+    dedupe,
+    parse_timestamp,
+    read_token_file,
+    resolve_token,
+    split_values,
+)
 from .base import PlatformAdapter, PlatformError, UsageError
 from .registry import register
 
@@ -32,6 +39,8 @@ CLASS_SLUGS = {
     "modpack": "modpacks",
     "resourcepack": "texture-packs",
     "shader": "shaders",
+    # 后台实际用的 slug 是 data-packs（实测），和 Modrinth 的 datapack 不是同一个拼法。
+    "datapack": "data-packs",
 }
 
 STATUS_NAMES = {
@@ -41,6 +50,9 @@ STATUS_NAMES = {
     13: "Baking",
     16: "Published",
 }
+
+#: 发布类型（渠道）：后台用的是数字，和 Modrinth 的 release/beta/alpha 对应。
+RELEASE_TYPES = {1: "release", 2: "beta", 3: "alpha"}
 
 _FILE_PAGE_SIZE = 50
 
@@ -180,6 +192,9 @@ class CurseForgePlatform(PlatformAdapter):
                         title=item.get("name") or item.get("projectTitle") or slug,
                         url=f"https://www.curseforge.com/minecraft/{class_slug}/{slug}",
                         kind=class_slug,
+                        downloads=as_int(item.get("totalDownloads")),
+                        # ``lastUpdated`` 是后台记录的项目最近变动；实测字段名如此。
+                        updated=parse_timestamp(item.get("lastUpdated")),
                     )
                 )
             if len(page) < _FILE_PAGE_SIZE:
@@ -203,6 +218,12 @@ class CurseForgePlatform(PlatformAdapter):
         rows = self._project_files(int(project.id), {"gameVersions": source_ids})
         found: list[Candidate] = []
         for row in rows:
+            if (
+                query.version_types is not None
+                and RELEASE_TYPES.get(row.get("releaseType"))
+                not in query.version_types
+            ):
+                continue
             entries = row.get("gameVersions") or []
             labels = [entry["Label"] for entry in entries]
             if not (set(labels) & query.sources):

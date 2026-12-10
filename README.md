@@ -91,7 +91,13 @@ no platform is left. The default project type is `mod`; use `--types all` for ev
 | `--json` | Print one JSON document on stdout (progress moves to stderr) |
 | `--undo LOG` | Restore the tags recorded in `LOG` instead of backfilling |
 | `--force` | With `--undo`: restore even if the release changed since the original write |
-| `--types` | Project type (default `mod`); `all` means every type |
+| `--types` | Project type: `mod`, `modpack`, `resourcepack`, `shader`, `datapack` (default `mod`); `all` means every type |
+| `--project` | Only handle these projects: ID, slug or title; prefix `modrinth:` / `curseforge:` to pin a platform |
+| `--exclude-project` | Leave these projects alone (same syntax as `--project`) |
+| `--min-downloads N` | Only handle projects with at least N downloads (the platform's project total) |
+| `--updated-since WHEN` | Only handle projects active at or after WHEN: `7d` / `2w` / `3mo` / `1y`, `2026-06-30`, or an ISO timestamp |
+| `--updated-until WHEN` | Only handle projects active at or before WHEN (same formats); combine with `--updated-since` for a range |
+| `--version-types` | Only handle releases of these channels: `release` / `beta` / `alpha` (default: all) |
 | `--dry-run` | Only print the requests that would be sent |
 | `--yes` | Skip the interactive confirmation |
 | `--log` / `--no-log` | Whether to write the operation log (on by default) |
@@ -100,6 +106,48 @@ no platform is left. The default project type is `mod`; use `--types all` for ev
 | `--modrinth-user` / `--modrinth-statuses` / `--modrinth-token-file` | Modrinth only |
 | `--curseforge-role` / `--curseforge-statuses` / `--curseforge-token-file` | CurseForge only |
 | `--curseforge-environment auto\|preserve\|client\|server\|both` | CurseForge environment policy |
+
+### Selecting projects
+
+Three kinds of filter decide what is scanned: `--types` (the shared kind vocabulary, so
+the same value means the same thing on every platform), the project filters (names,
+downloads, activity window), and `--version-types` (the release channel). None of them
+widens what is written: a release is still only touched when it already carries a
+`--source` version and lacks a `--target` one.
+
+`--project` keeps only the projects you name, `--exclude-project` drops the ones you name.
+Both accept an ID, a slug or a title, matched case-insensitively. A bare value is matched
+on every platform; the platform prefix pins it, which is what an ID needs
+(`--project modrinth:AbC12345`), while a slug usually works bare because the same project
+tends to use the same slug on both platforms. Repeat the option or separate values with
+commas.
+
+Two project metrics narrow the scan further, and both platforms supply them:
+
+- `--min-downloads N` — the platform's project total (`downloads` on Modrinth,
+  `totalDownloads` on CurseForge).
+- `--updated-since WHEN` / `--updated-until WHEN` — **project last activity**: Modrinth's
+  `updated` and CurseForge's `lastUpdated`, the last time the project entry itself
+  changed. That is close to, but not the same as, "the last time a file was published":
+  CurseForge also exposes `dateLastReleasedFile`, while Modrinth has no project-level
+  equivalent, so the shared option deliberately means "activity", not "release".
+  - Both bounds are inclusive and together form a range; a bare date used as an upper
+    bound covers that whole day. Times are compared in UTC.
+  - `WHEN` accepts `7d` / `2w` / `3mo` / `1y` (counting back from now), a date like
+    `2026-06-30`, or an ISO timestamp. Relative values are resolved before the run and the
+    absolute window is what gets logged, so a run stays reproducible.
+
+`--version-types` filters releases rather than projects: only releases of the given
+channel (`release`, `beta`, `alpha`) are considered — Modrinth's `version_type`,
+CurseForge's `releaseType` (1/2/3).
+
+A name that matches no project anywhere is a usage error (exit 2) rather than a silent
+no-op, because "nothing needed changing" is the most expensive way for a tool that writes
+live metadata to be wrong. The same applies to a metric a platform cannot supply: the run
+fails instead of quietly filtering that platform down to zero. When a platform's project
+list could not be loaded, the filter cannot be verified there and the run warns instead of
+guessing. The number of projects kept is printed, written to the operation log and echoed
+in `--json` (`filters`).
 
 ## Credentials
 
@@ -183,6 +231,8 @@ What it does, and does not do:
 - Logs written by versions that predate this feature have no recorded restore payload.
   Modrinth is still restored exactly; CurseForge falls back to looking the version IDs up
   by name, preferring the type used at write time.
+- `--project` / `--exclude-project` are rejected with `--undo`: a restore replays exactly
+  what the log recorded, so a project filter there could only be a silent no-op.
 - `--undo` writes its own operation log, so a rollback is auditable too.
 
 ## Machine-readable output
@@ -209,6 +259,14 @@ The document describes both `apply` and `--undo` runs:
   "source": null,
   "targets": ["1.21.4"],
   "sources": ["1.21.3"],
+  "filters": {
+    "project": ["demo"],
+    "exclude_project": [],
+    "min_downloads": null,
+    "updated_since": null,
+    "updated_until": null,
+    "version_types": []
+  },
   "truncated": null,
   "warnings": ["Modrinth: MODRINTH_TOKEN is required, or name the account with --modrinth-user"],
   "totals": {"releases": 2, "success": 1, "failed": 1, "skipped": 0, "planned": 0, "pending": 0},
@@ -249,6 +307,10 @@ Reading it:
   machine-readable `reason` (`truncated`, `changed_since_write`, `no_adapter`,
   `no_restore_payload`, `read_failed`).
 - `from` is the tag list recorded before this run's write, `to` what it writes.
+- `filters` echoes every selection filter: the project names as given, `min_downloads`,
+  the release `version_types`, and the resolved absolute `updated_since` / `updated_until`
+  (UTC, so a `7d` in the command line becomes a fixed instant). Unset keys are `null` or
+  an empty list. `--undo` never selects projects, so there the whole object is `null`.
 - The document is pure ASCII (`\uXXXX` escapes for non-English text), so a console or pipe
   with a legacy encoding cannot corrupt it — a real risk on Windows.
 - Usage errors that argparse catches before the run starts (missing `--target`, ...) still
@@ -286,6 +348,7 @@ src/version_backfill/
   i18n.py                Message catalog (English/Simplified Chinese) and language detection
   models.py              Project / Release / Candidate / Query
   report.py              Structured run result (the --json document)
+  selection.py           Project selection (names, downloads, activity window)
   util.py                Small shared parsers (comma lists, project types, dedupe)
   undo.py                Reading an operation log back into restore entries
   _version.py            Single source of the version number

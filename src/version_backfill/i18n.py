@@ -95,9 +95,40 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "zh": "配合 --undo：即使该发布在写入之后又被改动过，也照样还原",
     },
     "cli.arg.types": {
-        "en": "Project type: mod / modpack / resourcepack / shader, comma separated; "
-        "all means every type (default: mod)",
-        "zh": "项目类型：mod / modpack / resourcepack / shader，逗号分隔；all 表示全部（默认 mod）",
+        "en": "Project type: mod / modpack / resourcepack / shader / datapack, comma "
+        "separated; all means every type (default: mod)",
+        "zh": "项目类型：mod / modpack / resourcepack / shader / datapack，逗号分隔；"
+        "all 表示全部（默认 mod）",
+    },
+    "cli.arg.project": {
+        "en": "Only handle these projects: ID, slug or title; prefix with modrinth: or "
+        "curseforge: to pin a platform; repeatable or comma separated",
+        "zh": "只处理这些项目：ID、slug 或标题；加 modrinth: 或 curseforge: 前缀可限定平台；"
+        "可重复或用逗号分隔",
+    },
+    "cli.arg.exclude_project": {
+        "en": "Leave these projects alone (same syntax as --project)",
+        "zh": "不处理这些项目（语法同 --project）",
+    },
+    "cli.arg.min_downloads": {
+        "en": "Only handle projects with at least this many downloads (the platform's "
+        "project total)",
+        "zh": "只处理下载量不低于这个数的项目（平台统计的项目总下载量）",
+    },
+    "cli.arg.updated_since": {
+        "en": "Only handle projects active since this time: 7d / 2w / 3mo / 1y, a date "
+        "like 2026-06-30, or an ISO timestamp",
+        "zh": "只处理在这之后有活动的项目：7d / 2w / 3mo / 1y、日期 2026-06-30，或 ISO 时间",
+    },
+    "cli.arg.updated_until": {
+        "en": "Only handle projects active at or before this time (same formats); "
+        "combine with --updated-since for a range",
+        "zh": "只处理在这之前（含）有活动的项目（写法同上）；与 --updated-since 合用即时间范围",
+    },
+    "cli.arg.version_types": {
+        "en": "Only handle releases of these types: release / beta / alpha, comma "
+        "separated (default: all)",
+        "zh": "只处理这些发布类型：release / beta / alpha，逗号分隔（默认全部）",
     },
     "cli.arg.dry_run": {
         "en": "Only list the requests that would be sent",
@@ -194,9 +225,19 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "[{title}] {projects} project(s) found, filtering…",
         "zh": "[{title}] 共 {projects} 个项目，开始筛选…",
     },
+    "platform.projects_selected": {
+        "en": "[{title}] {selected} of {total} project(s) selected",
+        "zh": "[{title}] 选中 {selected}/{total} 个项目",
+    },
     "project.skipped": {
         "en": "[{title}] {project} skipped: {error}",
         "zh": "[{title}] {project} 跳过：{error}",
+    },
+    "project.filter_unverified": {
+        "en": "Warning: cannot verify the project filter ({values}): a project list "
+        "failed to load, so these values may match nothing.",
+        "zh": "警告：无法校验项目筛选（{values}）：有平台的项目列表没取到，"
+        "这些值可能一个都匹配不到。",
     },
     # 列表展示
     "display.nothing": {
@@ -326,9 +367,55 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "--undo cannot be combined with --target/--source.",
         "zh": "--undo 不能与 --target/--source 一起使用。",
     },
+    "error.undo_filter": {
+        "en": "--undo cannot be combined with project or release filters (--project, "
+        "--exclude-project, --min-downloads, --updated-*, --version-types); it "
+        "restores whatever the log recorded.",
+        "zh": "--undo 不能与项目/发布筛选（--project、--exclude-project、--min-downloads、"
+        "--updated-*、--version-types）一起使用；它还原日志里记录的内容。",
+    },
     "error.invalid_limit": {
         "en": "--limit must be a positive integer.",
         "zh": "--limit 必须是正整数。",
+    },
+    "error.unknown_types": {
+        "en": "unknown project type(s): {values}; use {kinds}, or all.",
+        "zh": "未知的项目类型：{values}；可用 {kinds}，或 all。",
+    },
+    "error.filter_no_match": {
+        "en": "Error: no project matches {values}. Check the spelling; slugs and "
+        "titles are matched across platforms, IDs only on their own platform "
+        "(prefix with modrinth: or curseforge:).",
+        "zh": "错误：没有项目匹配 {values}。请检查拼写；slug 和标题可以跨平台匹配，"
+        "ID 只属于它自己的平台（需要时加 modrinth: 或 curseforge: 前缀）。",
+    },
+    "error.filter_platform": {
+        "en": "Error: {values} names a platform this run does not process ({platforms}).",
+        "zh": "错误：{values} 指定了本次不处理的平台（{platforms}）。",
+    },
+    "error.filter_metric_unsupported": {
+        "en": "Error: [{title}] cannot filter by {metrics}: this platform does not "
+        "provide it.",
+        "zh": "错误：[{title}] 无法按 {metrics} 筛选：该平台不提供这个指标。",
+    },
+    "error.invalid_min_downloads": {
+        "en": "--min-downloads cannot be negative.",
+        "zh": "--min-downloads 不能是负数。",
+    },
+    "error.invalid_time": {
+        "en": "cannot parse the value {value} for {option}; use 7d / 2w / 3mo / 1y, a "
+        "date like 2026-06-30, or an ISO timestamp.",
+        "zh": "无法解析 {option} 的取值 {value}；可用 7d / 2w / 3mo / 1y、日期 "
+        "2026-06-30，或 ISO 时间。",
+    },
+    "error.empty_time_range": {
+        "en": "the time range is empty: --updated-since {since} is after "
+        "--updated-until {until}.",
+        "zh": "时间范围为空：--updated-since {since} 晚于 --updated-until {until}。",
+    },
+    "error.unknown_version_types": {
+        "en": "unknown release type(s): {values}; use {kinds}.",
+        "zh": "未知的发布类型：{values}；可用 {kinds}。",
     },
     "plan.truncated": {
         "en": "\nNote: --limit kept the first {kept} release(s); {dropped} were left "

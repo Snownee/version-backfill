@@ -9,7 +9,14 @@ from typing import Any, Iterable, Mapping
 from ..http import ApiError, request_json
 from ..i18n import t
 from ..models import Candidate, Project, Query, Release
-from ..util import dedupe, read_token_file, resolve_token, split_values
+from ..util import (
+    as_int,
+    dedupe,
+    parse_timestamp,
+    read_token_file,
+    resolve_token,
+    split_values,
+)
 from .base import PlatformAdapter, PlatformError, UsageError
 from .registry import register
 
@@ -102,6 +109,10 @@ class ModrinthPlatform(PlatformAdapter):
                     title=project.get("title") or slug,
                     url=f"https://modrinth.com/{kind}/{slug}",
                     kind=kind,
+                    downloads=as_int(project.get("downloads")),
+                    # ``updated`` 是项目对象最近一次变动，不是“最近发版”；帮助里写的就是
+                    # “项目最近活动”，两边口径一致。
+                    updated=parse_timestamp(project.get("updated")),
                 )
             )
         result.sort(key=lambda item: item.title.lower())
@@ -119,6 +130,11 @@ class ModrinthPlatform(PlatformAdapter):
         found: list[Candidate] = []
         for version in versions:
             if version.get("status") not in self.statuses:
+                continue
+            if (
+                query.version_types is not None
+                and version.get("version_type") not in query.version_types
+            ):
                 continue
             current = list(version.get("game_versions") or [])
             if not (set(current) & query.sources):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 from tests.helpers import make_args, make_query
@@ -112,6 +113,43 @@ class EnsureWriteTests(unittest.TestCase):
         self.assertIn("MODRINTH_TOKEN", str(caught.exception))
 
 
+class ProjectsTests(unittest.TestCase):
+    def _page(self, **overrides):
+        project = {
+            "id": "proj-1",
+            "slug": "demo",
+            "title": "Demo",
+            "project_type": "mod",
+            "downloads": 1234,
+            "updated": "2026-08-29T08:24:58.747Z",
+        }
+        project.update(overrides)
+        return [project]
+
+    def test_metrics_come_from_the_project_object(self) -> None:
+        adapter = _adapter()
+        with mock.patch(
+            "version_backfill.platforms.modrinth.request_json",
+            return_value=self._page(),
+        ):
+            projects = adapter.projects()
+        self.assertEqual(projects[0].downloads, 1234)
+        self.assertEqual(
+            projects[0].updated,
+            datetime(2026, 8, 29, 8, 24, 58, 747000, tzinfo=timezone.utc),
+        )
+
+    def test_missing_metrics_stay_none(self) -> None:
+        adapter = _adapter()
+        with mock.patch(
+            "version_backfill.platforms.modrinth.request_json",
+            return_value=self._page(downloads=None, updated=None),
+        ):
+            projects = adapter.projects()
+        self.assertIsNone(projects[0].downloads)
+        self.assertIsNone(projects[0].updated)
+
+
 class CandidatesTests(unittest.TestCase):
     def setUp(self) -> None:
         self.adapter = _adapter()
@@ -159,6 +197,33 @@ class CandidatesTests(unittest.TestCase):
         ):
             found = self.adapter.candidates(PROJECT, make_query())
         self.assertEqual(found[0].planned, ("1.21.3", "1.21.4"))
+
+    def test_filters_release_types(self) -> None:
+        versions = [
+            {
+                "id": "r",
+                "version_number": "1.0",
+                "status": "listed",
+                "version_type": "release",
+                "game_versions": ["1.21.3"],
+            },
+            {
+                "id": "b",
+                "version_number": "1.1-beta",
+                "status": "listed",
+                "version_type": "beta",
+                "game_versions": ["1.21.3"],
+            },
+        ]
+        with mock.patch(
+            "version_backfill.platforms.modrinth.request_json", return_value=versions
+        ):
+            everything = self.adapter.candidates(PROJECT, make_query())
+            release_only = self.adapter.candidates(
+                PROJECT, make_query(version_types=frozenset({"release"}))
+            )
+        self.assertEqual([item.release.id for item in everything], ["r", "b"])
+        self.assertEqual([item.release.id for item in release_only], ["r"])
 
     def test_nothing_to_do(self) -> None:
         versions = [

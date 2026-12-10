@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 from tests.helpers import make_args, make_query
@@ -42,6 +43,7 @@ ROW = {
     "id": 5001,
     "displayName": "demo-1.0.jar",
     "status": 4,
+    "releaseType": 1,
     "gameVersions": [{"ID": 100, "Label": "1.21.3", "gameVersionTypeID": 1}],
 }
 
@@ -125,6 +127,45 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(adapter.token, "from-file")
 
 
+class ProjectsTests(unittest.TestCase):
+    def _page(self, **overrides):
+        project = {
+            "id": 4242,
+            "name": "Demo",
+            "slug": "demo",
+            "classSlug": "mc-mods",
+            "gameId": 432,
+            "role": "owner",
+            "totalDownloads": 10245716,
+            "lastUpdated": "2026-08-29T08:24:58.747Z",
+        }
+        project.update(overrides)
+        return [project]
+
+    def test_metrics_come_from_the_backend_row(self) -> None:
+        adapter = _adapter()
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json",
+            return_value=self._page(),
+        ):
+            projects = adapter.projects()
+        self.assertEqual(projects[0].downloads, 10245716)
+        self.assertEqual(
+            projects[0].updated,
+            datetime(2026, 8, 29, 8, 24, 58, 747000, tzinfo=timezone.utc),
+        )
+
+    def test_missing_metrics_stay_none(self) -> None:
+        adapter = _adapter()
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json",
+            return_value=self._page(totalDownloads=None, lastUpdated=None),
+        ):
+            projects = adapter.projects()
+        self.assertIsNone(projects[0].downloads)
+        self.assertIsNone(projects[0].updated)
+
+
 class CandidatesTests(unittest.TestCase):
     def _candidates(self, adapter, query=None):
         with mock.patch.object(adapter, "_project_files", return_value=[dict(ROW)]):
@@ -174,6 +215,18 @@ class CandidatesTests(unittest.TestCase):
         )
         with mock.patch.object(adapter, "_project_files", return_value=[row]):
             self.assertEqual(adapter.candidates(PROJECT, make_query()), [])
+
+    def test_filters_release_types(self) -> None:
+        adapter = _adapter()
+        beta = dict(ROW, id=5002, releaseType=2)
+        with mock.patch.object(adapter, "_project_files", return_value=[ROW, beta]):
+            everything = adapter.candidates(PROJECT, make_query())
+        with mock.patch.object(adapter, "_project_files", return_value=[ROW, beta]):
+            release_only = adapter.candidates(
+                PROJECT, make_query(version_types=frozenset({"release"}))
+            )
+        self.assertEqual(len(everything), 2)
+        self.assertEqual([item.release.id for item in release_only], ["5001"])
 
     def test_no_source_versions_means_no_candidates(self) -> None:
         adapter = _adapter()

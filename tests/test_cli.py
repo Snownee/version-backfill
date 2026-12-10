@@ -104,6 +104,170 @@ class ParseArgsTests(unittest.TestCase):
         )
         self.assertEqual(args.platform, available()[0])
 
+    def test_project_filters_are_repeatable_and_comma_separated(self) -> None:
+        args = parse_args(
+            [
+                "--target",
+                "1.21.4",
+                "--source",
+                "1.21.3",
+                "--project",
+                "demo",
+                "--project",
+                "other,third",
+                "--exclude-project",
+                "skip-me",
+            ]
+        )
+        self.assertEqual(args.project, ["demo", "other,third"])
+        self.assertEqual(args.exclude_project, ["skip-me"])
+
+    def test_unknown_project_type_exits_2(self) -> None:
+        # 拼错的类型过去会静默筛出 0 个项目；现在必须当场报错。
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                parse_args(
+                    ["--target", "1.21.4", "--source", "1.21.3", "--types", "mods"]
+                )
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("mods", stderr.getvalue())
+
+    def test_datapack_is_a_valid_project_type(self) -> None:
+        args = parse_args(
+            ["--target", "1.21.4", "--source", "1.21.3", "--types", "datapack"]
+        )
+        self.assertEqual(args.types, "datapack")
+
+    def test_undo_rejects_project_filters(self) -> None:
+        # --undo 还原的是日志里记录的内容，项目筛选在它这里没有意义。
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                parse_args(["--undo", "run.jsonl", "--project", "demo"])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("--undo", stderr.getvalue())
+
+    def test_undo_rejects_release_filters_too(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                parse_args(["--undo", "run.jsonl", "--version-types", "release"])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("--undo", stderr.getvalue())
+
+    def test_metric_and_release_filters_are_parsed(self) -> None:
+        args = parse_args(
+            [
+                "--target",
+                "1.21.4",
+                "--source",
+                "1.21.3",
+                "--min-downloads",
+                "500",
+                "--updated-since",
+                "2026-01-01",
+                "--updated-until",
+                "2026-06-30",
+                "--version-types",
+                "Release,BETA",
+            ]
+        )
+        self.assertEqual(args.min_downloads, 500)
+        self.assertEqual(args.version_types, frozenset({"release", "beta"}))
+        self.assertEqual(args.time_window.start.day, 1)
+        # 上界是“含当天”，所以落在那一天的最后一刻。
+        self.assertEqual(args.time_window.end.hour, 23)
+
+    def test_relative_time_bounds_are_resolved(self) -> None:
+        args = parse_args(
+            [
+                "--target",
+                "1.21.4",
+                "--source",
+                "1.21.3",
+                "--updated-since",
+                "2w",
+            ]
+        )
+        self.assertIsNotNone(args.time_window.start)
+        self.assertIsNone(args.time_window.end)
+        self.assertTrue(args.time_window.start.tzinfo is not None)
+
+    def test_negative_min_downloads_exits_2(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                parse_args(
+                    [
+                        "--target",
+                        "1.21.4",
+                        "--source",
+                        "1.21.3",
+                        "--min-downloads",
+                        "-1",
+                    ]
+                )
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("--min-downloads", stderr.getvalue())
+
+    def test_unparsable_time_exits_2(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                parse_args(
+                    [
+                        "--target",
+                        "1.21.4",
+                        "--source",
+                        "1.21.3",
+                        "--updated-since",
+                        "soon",
+                        "--lang",
+                        "en",
+                    ]
+                )
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("cannot parse", stderr.getvalue())
+
+    def test_an_empty_time_range_exits_2(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                parse_args(
+                    [
+                        "--target",
+                        "1.21.4",
+                        "--source",
+                        "1.21.3",
+                        "--updated-since",
+                        "2026-06-30",
+                        "--updated-until",
+                        "2026-01-01",
+                        "--lang",
+                        "en",
+                    ]
+                )
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("empty", stderr.getvalue())
+
+    def test_unknown_version_type_exits_2(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                parse_args(
+                    [
+                        "--target",
+                        "1.21.4",
+                        "--source",
+                        "1.21.3",
+                        "--version-types",
+                        "stable",
+                    ]
+                )
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("stable", stderr.getvalue())
+
 
 class StdioConfigurationTests(unittest.TestCase):
     """回归：argparse 输出之前必须已经配好 stdio。

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Mapping
 
 
@@ -16,6 +17,10 @@ class Project:
     title: str
     url: str
     kind: str
+    #: 项目指标，供 ``--min-downloads`` / ``--updated-*`` 使用。平台不提供时保持 None
+    #: （命令行会在筛不到之前指出哪个平台给不出这个指标）。
+    downloads: int | None = None
+    updated: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -54,3 +59,5 @@ class Query:
 
     targets: tuple[str, ...]
     sources: frozenset[str]
+    #: 只处理这些发布类型（release / beta / alpha）；None 表示不过滤。
+    version_types: frozenset[str] | None = None

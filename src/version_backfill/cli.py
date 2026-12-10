@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 
 from ._version import __version__
 from .audit import AuditLog, default_log_path
@@ -21,8 +22,14 @@ from .platforms import (
     get_platform,
 )
 from .report import ReleaseReport, Report
+from .selection import Selection, TimeWindow, parse_specs
 from .undo import UndoError, attempted_count, load_records, undoable_events
-from .util import split_values
+from .util import (
+    PROJECT_KINDS,
+    VERSION_TYPES,
+    parse_time_bound,
+    split_values,
+)
 
 
 def _parse_targets(values: list[str] | None) -> list[str]:
@@ -96,6 +103,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="mod",
         help=t("cli.arg.types"),
     )
+    parser.add_argument(
+        "--project",
+        action="append",
+        metavar="ID|SLUG|TITLE",
+        help=t("cli.arg.project"),
+    )
+    parser.add_argument(
+        "--exclude-project",
+        action="append",
+        metavar="ID|SLUG|TITLE",
+        help=t("cli.arg.exclude_project"),
+    )
+    parser.add_argument(
+        "--min-downloads",
+        type=int,
+        metavar="N",
+        help=t("cli.arg.min_downloads"),
+    )
+    parser.add_argument(
+        "--updated-since",
+        metavar="WHEN",
+        help=t("cli.arg.updated_since"),
+    )
+    parser.add_argument(
+        "--updated-until",
+        metavar="WHEN",
+        help=t("cli.arg.updated_until"),
+    )
+    parser.add_argument(
+        "--version-types",
+        metavar="TYPES",
+        help=t("cli.arg.version_types"),
+    )
     parser.add_argument("--dry-run", action="store_true", help=t("cli.arg.dry_run"))
     parser.add_argument("--yes", action="store_true", help=t("cli.arg.yes"))
     parser.add_argument(
@@ -141,15 +181,88 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     # 命令行上的 --lang 优先于预扫描结果（正常情况下两者一致）。
     set_language(args.lang)
+    _validate_type_vocabulary(args, parser)
     if args.undo:
-        # --undo 走的是日志还原，不需要也不该混入版本筛选条件。
+        # --undo 走的是日志还原，不需要也不该混入任何筛选条件。
         if args.target or args.source:
             parser.error(t("error.undo_exclusive"))
+        if _has_filters(args):
+            parser.error(t("error.undo_filter"))
     elif args.target is None or args.source is None:
         parser.error(t("error.missing_target_source"))
     if args.limit is not None and args.limit < 1:
         parser.error(t("error.invalid_limit"))
+    if args.min_downloads is not None and args.min_downloads < 0:
+        parser.error(t("error.invalid_min_downloads"))
+    args.version_types = _version_types(args.version_types, parser)
+    args.time_window = _time_window(args.updated_since, args.updated_until, parser)
     return args
+
+
+def _validate_type_vocabulary(args, parser) -> None:
+    """类型词表是跨平台统一的；拼错的类型过去只会静默筛出 0 个项目，现在直接报错。"""
+    unknown = sorted(
+        item
+        for item in split_values(args.types)
+        if item.lower() != "all" and item.lower() not in PROJECT_KINDS
+    )
+    if unknown:
+        parser.error(
+            t(
+                "error.unknown_types",
+                values=join(unknown),
+                kinds=join(sorted(PROJECT_KINDS)),
+            )
+        )
+
+
+def _has_filters(args) -> bool:
+    """这次运行有没有带项目/发布级别的筛选（--undo 不能和它们同用）。"""
+    return bool(
+        args.project
+        or args.exclude_project
+        or args.min_downloads is not None
+        or args.updated_since
+        or args.updated_until
+        or args.version_types
+    )
+
+
+def _version_types(value, parser):
+    """把 ``--version-types`` 归一成小写集合；None 表示不过滤。"""
+    names = {item.lower() for item in split_values(value)}
+    unknown = sorted(names - VERSION_TYPES)
+    if unknown:
+        parser.error(
+            t(
+                "error.unknown_version_types",
+                values=join(unknown),
+                kinds=join(sorted(VERSION_TYPES)),
+            )
+        )
+    return frozenset(names) or None
+
+
+def _time_window(since, until, parser):
+    """解析 ``--updated-since`` / ``--updated-until``；两者一起构成闭区间。"""
+    if not since and not until:
+        return None
+    now = datetime.now(timezone.utc)
+    start = parse_time_bound(since, now, end=False)
+    end = parse_time_bound(until, now, end=True)
+    if since and start is None:
+        parser.error(t("error.invalid_time", option="--updated-since", value=since))
+    if until and end is None:
+        parser.error(t("error.invalid_time", option="--updated-until", value=until))
+    if start is not None and end is not None and start > end:
+        parser.error(
+            t(
+                "error.empty_time_range",
+                since=start.replace(microsecond=0).isoformat(),
+                until=end.replace(microsecond=0).isoformat(),
+            )
+        )
+    return TimeWindow(start=start, end=end)
 
 
 def _selection(args: argparse.Namespace) -> list[str]:
@@ -233,8 +346,79 @@ def _resolve_targets(
     return available, missing
 
 
-def _collect(entries, query: Query, audit: AuditLog, report: Report):
-    plans = []
+def _check_selection(
+    selection: Selection,
+    listed,
+    attempted: set[str],
+    report: Report,
+) -> None:
+    """筛选条件对不上时在这里失败，而不是静默地少处理项目。
+
+    打错一个 slug 就会被当成“没有需要处理的”，对一个会写线上数据的工具来说是最坏的
+    失败方式：看上去一切正常。所以四种情况分开处置——平台不在本次范围、完全没匹配
+    到、平台给不出要用的指标（否则等于把整台平台筛成 0 个）、以及平台的项目列表没
+    读出来（只能警告，因为它可能真的存在）。
+    """
+    if not selection:
+        return
+    available_projects = {adapter.key: projects for adapter, _, projects in listed}
+    unmatched, unverified, unscanned = selection.missing(
+        available_projects, attempted
+    )
+    if unscanned:
+        platforms = sorted(
+            {spec.platform for spec in unscanned if spec.platform is not None}
+        )
+        message = t(
+            "error.filter_platform",
+            values=join([spec.display for spec in unscanned]),
+            platforms=join(platforms),
+        )
+        print(message, file=sys.stderr)
+        report.warn(message)
+        raise UsageError(message)
+    if unmatched:
+        message = t(
+            "error.filter_no_match",
+            values=join([spec.display for spec in unmatched]),
+        )
+        print(message, file=sys.stderr)
+        report.warn(message)
+        raise UsageError(message)
+    for adapter, _, projects in listed:
+        missing = selection.missing_metrics(projects)
+        if missing:
+            # 整台平台都给不出这个指标：不能当成“筛掉全部”，那是另一种静默空转。
+            message = t(
+                "error.filter_metric_unsupported",
+                title=adapter.title,
+                metrics=join(missing),
+            )
+            print(message, file=sys.stderr)
+            report.warn(message)
+            raise UsageError(message)
+    if unverified:
+        message = t(
+            "project.filter_unverified",
+            values=join([spec.display for spec in unverified]),
+        )
+        print(message, file=sys.stderr)
+        report.warn(message)
+
+
+def _collect(
+    entries,
+    query: Query,
+    audit: AuditLog,
+    report: Report,
+    selection: Selection,
+):
+    """先列出各平台的项目并按选择过滤，再逐个项目找候选。
+
+    分两步是必要的：``--project`` 打错字必须在写任何东西之前报错，而“有没有匹配到”
+    要等所有平台的项目列表都回来才知道。
+    """
+    listed = []
     for adapter, known in entries:
         scoped = replace(query, targets=tuple(known))
         entry = report.platform(adapter.key, adapter.title)
@@ -255,8 +439,24 @@ def _collect(entries, query: Query, audit: AuditLog, report: Report):
         print(
             t("platform.projects_scanning", title=adapter.title, projects=len(projects))
         )
+        listed.append((adapter, scoped, projects))
+
+    _check_selection(selection, listed, {adapter.key for adapter, _ in entries}, report)
+
+    plans = []
+    for adapter, scoped, projects in listed:
+        selected = selection.apply(projects)
+        if selection:
+            print(
+                t(
+                    "platform.projects_selected",
+                    title=adapter.title,
+                    selected=len(selected),
+                    total=len(projects),
+                )
+            )
         candidates: list[Candidate] = []
-        for project in projects:
+        for project in selected:
             try:
                 candidates.extend(adapter.candidates(project, scoped))
             except Exception as exc:
@@ -290,9 +490,10 @@ def _collect(entries, query: Query, audit: AuditLog, report: Report):
             "platform_scan",
             platform=adapter.key,
             projects=len(projects),
+            selected=len(selected),
             candidates=len(candidates),
         )
-        plans.append((adapter, len(projects), candidates))
+        plans.append((adapter, len(selected), candidates))
     return plans
 
 
@@ -369,6 +570,13 @@ def _describe_error(exc: BaseException) -> str:
     if isinstance(exc, (PlatformError, ApiError)):
         return str(exc)
     return f"{type(exc).__name__}: {exc}"
+
+
+def _iso(moment) -> str | None:
+    """时间点写成 UTC ISO 字符串；None 原样传下去。"""
+    if moment is None:
+        return None
+    return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _truncate(plans, limit: int):
@@ -866,7 +1074,27 @@ def _run(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
     args.targets = tuple(targets)
     report.targets = list(args.targets)
     report.sources = sorted(sources)
-    query = Query(targets=args.targets, sources=sources)
+    query = Query(
+        targets=args.targets,
+        sources=sources,
+        version_types=args.version_types,
+    )
+    selection = Selection(
+        include=parse_specs(args.project, available()),
+        exclude=parse_specs(args.exclude_project, available()),
+        min_downloads=args.min_downloads,
+        window=args.time_window,
+    )
+    # 筛选条件必须进 --json：它决定了这次跑动了哪些项目，事后要能解释；时间窗存成
+    # 解析后的绝对时间，否则“7d”这种写法下周就复现不出来了。
+    report.filters = {
+        "project": [spec.display for spec in selection.include],
+        "exclude_project": [spec.display for spec in selection.exclude],
+        "min_downloads": args.min_downloads,
+        "updated_since": _iso(args.time_window.start if args.time_window else None),
+        "updated_until": _iso(args.time_window.end if args.time_window else None),
+        "version_types": sorted(args.version_types) if args.version_types else [],
+    }
 
     audit.event(
         "session_start",
@@ -875,6 +1103,12 @@ def _run(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
         targets=list(args.targets),
         sources=sorted(sources),
         types=args.types,
+        project=list(report.filters["project"]),
+        exclude_project=list(report.filters["exclude_project"]),
+        min_downloads=args.min_downloads,
+        updated_since=report.filters["updated_since"],
+        updated_until=report.filters["updated_until"],
+        version_types=list(report.filters["version_types"]),
         limit=args.limit,
     )
 
@@ -912,9 +1146,18 @@ def _run(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
         audit.event("result", candidates=0, error="no_target_version")
         return 1
 
-    plans = _collect(
-        [(adapter, known) for adapter, known, _ in resolved], query, audit, report
-    )
+    try:
+        plans = _collect(
+            [(adapter, known) for adapter, known, _ in resolved],
+            query,
+            audit,
+            report,
+            selection,
+        )
+    except UsageError as exc:
+        # 筛选条件没匹配到任何项目：还没扫候选、更没写任何东西，按用法错误收场。
+        audit.event("result", candidates=0, error=str(exc))
+        return 2
     if args.limit:
         plans, dropped = _truncate(plans, args.limit)
         if dropped:
