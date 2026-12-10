@@ -97,8 +97,8 @@ no platform is left. The default project type is `mod`; use `--types all` for ev
 | `--log` / `--no-log` | Whether to write the operation log (on by default) |
 | `--log-file` | Log path; defaults to `logs/version_backfill/<time>-<pid>.jsonl` |
 | `--lang auto\|en\|zh` | Message language (default `auto`: system locale, English fallback) |
-| `--modrinth-user` / `--modrinth-statuses` | Modrinth only |
-| `--curseforge-role` / `--curseforge-statuses` | CurseForge only |
+| `--modrinth-user` / `--modrinth-statuses` / `--modrinth-token-file` | Modrinth only |
+| `--curseforge-role` / `--curseforge-statuses` / `--curseforge-token-file` | CurseForge only |
 | `--curseforge-environment auto\|preserve\|client\|server\|both` | CurseForge environment policy |
 
 ## Credentials
@@ -111,11 +111,23 @@ no platform is left. The default project type is `mod`; use `--types all` for ev
 If the Modrinth token lacks `USER_READ`, pass `--modrinth-user <username>` so the tool
 knows whose projects to scan.
 
-Tokens are read from the environment **only** — there is deliberately no `--token` flag,
-because a token on the command line ends up in shell history, in the process list, and in
-CI logs. The tool never logs a token either; CurseForge's account line records a short
-irreversible fingerprint instead (so you can tell which token a run used), and `--yes`
-never prompts for one interactively.
+A token is never accepted as a command-line *value* — that would put it in shell history,
+the process list and CI logs. There are two supported sources:
+
+```powershell
+# 1. Environment variable (the usual choice, and what CI secrets give you)
+$env:MODRINTH_TOKEN = "..."
+
+# 2. A file, for secrets mounted as files (Docker/K8s) or to keep the token out of the
+#    environment entirely. The explicit flag wins over the environment variable.
+version-backfill --modrinth-token-file C:\secrets\modrinth.txt ...
+```
+
+The file is read as UTF-8 (a BOM and a trailing newline are tolerated), and an unreadable
+or empty file is a usage error (exit code 2) rather than a silently skipped platform.
+The tool never logs a token; CurseForge's account line records a short irreversible
+fingerprint instead (so you can tell which token a run used), and `--yes` never prompts
+for one interactively.
 
 ## Exit codes
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -51,6 +52,21 @@ class ValidateArgsTests(unittest.TestCase):
     def test_default_is_accepted(self) -> None:
         ModrinthPlatform.validate_args(make_args())
 
+    def test_unreadable_token_file_is_a_usage_error(self) -> None:
+        with self.assertRaises(UsageError) as caught:
+            ModrinthPlatform.validate_args(
+                make_args(modrinth_token_file=os.path.join("nope", "token.txt"))
+            )
+        self.assertIn("token.txt", str(caught.exception))
+
+    def test_empty_token_file_is_a_usage_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "token.txt")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("  \n")
+            with self.assertRaises(UsageError):
+                ModrinthPlatform.validate_args(make_args(modrinth_token_file=path))
+
 
 class PrepareTests(unittest.TestCase):
     def test_uses_token_account(self) -> None:
@@ -60,6 +76,17 @@ class PrepareTests(unittest.TestCase):
             return_value={"id": "user-9", "username": "alice"},
         ):
             self.assertEqual(adapter.prepare(), "alice (user-9)")
+
+    def test_token_file_wins_over_the_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "token.txt")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("from-file\n")
+            with mock.patch.dict(
+                os.environ, {"MODRINTH_TOKEN": "from-env"}, clear=False
+            ):
+                adapter = ModrinthPlatform(make_args(modrinth_token_file=path))
+        self.assertEqual(adapter.token, "from-file")
 
     def test_requires_token_or_user(self) -> None:
         # 不提供令牌、也不指定账号时必须明确报错，而不是静默跑空。

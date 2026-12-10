@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -72,6 +73,13 @@ class ValidateArgsTests(unittest.TestCase):
     def test_default_is_accepted(self) -> None:
         CurseForgePlatform.validate_args(make_args())
 
+    def test_unreadable_token_file_is_a_usage_error(self) -> None:
+        with self.assertRaises(UsageError) as caught:
+            CurseForgePlatform.validate_args(
+                make_args(curseforge_token_file=os.path.join("nope", "token.txt"))
+            )
+        self.assertIn("token.txt", str(caught.exception))
+
 
 class PrepareTests(unittest.TestCase):
     def test_missing_token_is_reported(self) -> None:
@@ -106,6 +114,15 @@ class PrepareTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CURSE_TOKEN": "another-token"}, clear=False):
             second = CurseForgePlatform(make_args())
         self.assertNotEqual(first.token_fingerprint(), second.token_fingerprint())
+
+    def test_token_file_wins_over_the_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "token.txt")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("from-file\n")
+            with mock.patch.dict(os.environ, {"CURSE_TOKEN": "from-env"}, clear=False):
+                adapter = CurseForgePlatform(make_args(curseforge_token_file=path))
+        self.assertEqual(adapter.token, "from-file")
 
 
 class CandidatesTests(unittest.TestCase):

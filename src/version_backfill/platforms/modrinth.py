@@ -10,7 +10,7 @@ from typing import Any, Iterable, Mapping
 from ..http import ApiError, request_json
 from ..i18n import t
 from ..models import Candidate, Project, Query, Release
-from ..util import dedupe, split_values
+from ..util import dedupe, read_token_file, resolve_token, split_values
 from .base import PlatformAdapter, PlatformError, UsageError
 from .registry import register
 
@@ -24,7 +24,9 @@ class ModrinthPlatform(PlatformAdapter):
 
     def __init__(self, args) -> None:
         super().__init__(args)
-        self.token = (os.environ.get("MODRINTH_TOKEN") or "").strip() or None
+        self.token = resolve_token(
+            getattr(args, "modrinth_token_file", None), "MODRINTH_TOKEN"
+        )
         self.user_ref = (args.modrinth_user or "").strip() or None
         self.statuses = frozenset(split_values(args.modrinth_statuses))
         self.me: dict | None = None
@@ -39,11 +41,24 @@ class ModrinthPlatform(PlatformAdapter):
             default="listed",
             help=t("modrinth.arg.statuses"),
         )
+        group.add_argument(
+            "--modrinth-token-file",
+            metavar="PATH",
+            help=t("modrinth.arg.token_file"),
+        )
 
     @classmethod
     def validate_args(cls, args) -> None:
         if not split_values(args.modrinth_statuses):
             raise UsageError(t("error.empty_modrinth_statuses"))
+        token_file = getattr(args, "modrinth_token_file", None)
+        if token_file:
+            try:
+                read_token_file(token_file)
+            except (OSError, ValueError) as exc:
+                raise UsageError(
+                    t("error.token_file", path=token_file, error=exc)
+                ) from None
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": self.token} if self.token else {}

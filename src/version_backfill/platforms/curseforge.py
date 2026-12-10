@@ -16,7 +16,7 @@ from typing import Any, Iterable, Mapping
 from ..http import ApiError, post_multipart, request_json
 from ..i18n import t
 from ..models import Candidate, Project, Query, Release
-from ..util import dedupe, split_values
+from ..util import dedupe, read_token_file, resolve_token, split_values
 from .base import PlatformAdapter, PlatformError, UsageError
 from .registry import register
 
@@ -61,7 +61,9 @@ class CurseForgePlatform(PlatformAdapter):
 
     def __init__(self, args) -> None:
         super().__init__(args)
-        self.token = (os.environ.get("CURSE_TOKEN") or "").strip() or None
+        self.token = resolve_token(
+            getattr(args, "curseforge_token_file", None), "CURSE_TOKEN"
+        )
         self.statuses = tuple(
             sorted(int(item) for item in split_values(args.curseforge_statuses))
         )
@@ -91,6 +93,11 @@ class CurseForgePlatform(PlatformAdapter):
             default="auto",
             help=t("curseforge.arg.environment"),
         )
+        group.add_argument(
+            "--curseforge-token-file",
+            metavar="PATH",
+            help=t("curseforge.arg.token_file"),
+        )
 
     @classmethod
     def validate_args(cls, args) -> None:
@@ -101,6 +108,14 @@ class CurseForgePlatform(PlatformAdapter):
             {int(item) for item in raw}
         except ValueError:
             raise UsageError(t("error.invalid_curseforge_statuses")) from None
+        token_file = getattr(args, "curseforge_token_file", None)
+        if token_file:
+            try:
+                read_token_file(token_file)
+            except (OSError, ValueError) as exc:
+                raise UsageError(
+                    t("error.token_file", path=token_file, error=exc)
+                ) from None
 
     def _headers(self) -> dict[str, str]:
         return {"X-Api-Token": self.token} if self.token else {}

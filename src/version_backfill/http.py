@@ -21,7 +21,9 @@ class ApiError(Exception):
         self.status = status
         self.body = body
         self.url = url
-        super().__init__(f"HTTP {status}: {body[:200]}")
+        detail = (body or "").strip()[:200]
+        message = f"HTTP {status}: {detail}" if detail else f"HTTP {status}"
+        super().__init__(message)
 
 
 def _retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:

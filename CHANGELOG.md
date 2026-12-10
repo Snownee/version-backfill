@@ -11,6 +11,22 @@ it.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-11
+
+### Added
+
+- `--modrinth-token-file PATH` and `--curseforge-token-file PATH`: read the token from a
+  file, which is the missing option for secrets mounted as files (Docker/K8s) and for
+  keeping the token out of the environment. The explicit flag wins over
+  `MODRINTH_TOKEN` / `CURSE_TOKEN`.
+  - The file is read as UTF-8; a BOM and a trailing newline are tolerated.
+  - An unreadable or empty file is a usage error (exit 2) before any request is made,
+    rather than a silently skipped platform.
+
+### Fixed
+
+- `ApiError` no longer renders as `HTTP 404: ` when the response body is empty.
+
 ## [0.5.0] - 2026-12-11
 
 ### Changed

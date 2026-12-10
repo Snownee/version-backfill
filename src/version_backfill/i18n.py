@@ -58,11 +58,12 @@ _MESSAGES: dict[str, dict[str, str]] = {
     "cli.epilog": {
         "en": (
             "Modrinth needs MODRINTH_TOKEN; CurseForge needs CURSE_TOKEN (author token). "
-            "Tokens are read from the environment only, never from the command line."
+            "Both can also be read from a file with --*-token-file; the token itself is "
+            "never accepted as an argument."
         ),
         "zh": (
             "Modrinth 需要 MODRINTH_TOKEN；CurseForge 需要 CURSE_TOKEN（作者令牌）。"
-            "令牌只从环境变量读取，不接受命令行参数。"
+            "也可以用 --*-token-file 从文件读取；令牌本身不接受命令行参数。"
         ),
     },
     "cli.arg.platform": {
@@ -135,6 +136,11 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "Username or ID; defaults to the token account (needs USER_READ)",
         "zh": "用户名或 ID；省略时用令牌账号（需要 USER_READ）",
     },
+    "modrinth.arg.token_file": {
+        "en": "Read the PAT from this file; takes precedence over MODRINTH_TOKEN. "
+        "The token itself is never accepted as an argument",
+        "zh": "从这个文件读 PAT，优先于 MODRINTH_TOKEN。令牌本身不接受命令行参数",
+    },
     "modrinth.arg.statuses": {
         "en": "Version statuses to modify, comma separated (default: listed)",
         "zh": "要修改的版本状态，逗号分隔（默认 listed）",
@@ -143,6 +149,11 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "Only handle projects with these roles, comma separated: "
         "owner / member / all (default: owner)",
         "zh": "只处理这些身份的项目，逗号分隔：owner / member / all（默认 owner）",
+    },
+    "curseforge.arg.token_file": {
+        "en": "Read the author token from this file; takes precedence over "
+        "CURSE_TOKEN. The token itself is never accepted as an argument",
+        "zh": "从这个文件读作者令牌，优先于 CURSE_TOKEN。令牌本身不接受命令行参数",
     },
     "curseforge.arg.statuses": {
         "en": "File status IDs to modify, comma separated (default: 4=Approved)",
@@ -327,6 +338,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
     "error.empty_source": {
         "en": "Error: --source cannot be empty.",
         "zh": "错误：--source 不能为空。",
+    },
+    "error.token_file": {
+        "en": "Error: cannot use the token file {path}: {error}",
+        "zh": "错误：无法使用令牌文件 {path}：{error}",
     },
     "error.empty_modrinth_statuses": {
         "en": "Error: --modrinth-statuses cannot be empty.",

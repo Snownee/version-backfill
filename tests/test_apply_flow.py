@@ -154,6 +154,26 @@ class CommandValidationsTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("numeric", err)
 
+    def test_missing_token_file_is_a_usage_error(self) -> None:
+        # 路径写错要在发请求之前就报错，而不是把平台悄悄跳过。
+        code, _, err = self._run(
+            [
+                "--target",
+                "1.21.4",
+                "--source",
+                "1.21.3",
+                "--platform",
+                "modrinth",
+                "--modrinth-token-file",
+                os.path.join("nope", "token.txt"),
+                "--lang",
+                "en",
+                "--no-log",
+            ]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("token file", err)
+
     def test_limit_must_be_positive(self) -> None:
         code, _, err = self._run(
             ["--target", "1.21.4", "--source", "1.21.3", "--limit", "0", "--lang", "en"]

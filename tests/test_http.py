@@ -7,7 +7,7 @@ import unittest
 import urllib.error
 
 from version_backfill._version import __version__
-from version_backfill.http import USER_AGENT, _retry_delay
+from version_backfill.http import USER_AGENT, ApiError, _retry_delay
 
 
 def _http_error(headers: dict[str, str] | None = None, code: int = 429) -> urllib.error.HTTPError:
@@ -38,6 +38,19 @@ class RetryDelayTests(unittest.TestCase):
 
     def test_upper_bound(self) -> None:
         self.assertEqual(_retry_delay(_http_error({"Retry-After": "300"}), 0), 60.0)
+
+
+class ApiErrorTests(unittest.TestCase):
+    def test_message_includes_the_body(self) -> None:
+        self.assertEqual(str(ApiError(403, "forbidden")), "HTTP 403: forbidden")
+
+    def test_empty_body_does_not_leave_a_dangling_colon(self) -> None:
+        self.assertEqual(str(ApiError(404, "")), "HTTP 404")
+        self.assertEqual(str(ApiError(500, "   \n")), "HTTP 500")
+
+    def test_body_is_truncated(self) -> None:
+        message = str(ApiError(400, "x" * 500))
+        self.assertLess(len(message), 250)
 
 
 class UserAgentTests(unittest.TestCase):
