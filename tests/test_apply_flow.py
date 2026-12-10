@@ -16,6 +16,7 @@ from version_backfill.audit import AuditLog
 from version_backfill.cli import _apply, _truncate, main
 from version_backfill.models import Candidate, Project, Release
 from version_backfill.platforms import registry
+from version_backfill.report import Report
 
 
 def _candidate(release_id: str, project_id: str = "p1") -> Candidate:
@@ -86,9 +87,10 @@ class ApplyIsolationTests(unittest.TestCase):
         adapter.verify_delay = 0.0
         log_path = os.path.join(self._tmp.name, "apply.jsonl")
         audit = AuditLog(log_path)
+        report = Report()
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
-            code = _apply([(adapter, 1, candidates)], audit)
+            code = _apply([(adapter, 1, candidates)], audit, report)
         audit.close()
         with open(log_path, encoding="utf-8") as handle:
             records = [json.loads(line) for line in handle if line.strip()]
@@ -214,6 +216,177 @@ class CommandValidationsTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("[Memory] PUT /release/r1", out)
         self.assertEqual(MemoryAdapter.writes, [])
+
+
+class JsonOutputTests(unittest.TestCase):
+    """--json 的契约：stdout 上只有一份 JSON，人类可读的东西全在 stderr。"""
+
+    def setUp(self) -> None:
+        self._snapshot = dict(registry._REGISTRY)
+        registry.register(MemoryAdapter)
+        self.addCleanup(self._restore)
+        MemoryAdapter.reset()
+        i18n.set_language("en")
+        project = _candidate("r1").project
+        MemoryAdapter.projects_data = [project]
+        MemoryAdapter.candidates_data = {
+            "p1": [_candidate("r1"), _candidate("r2")]
+        }
+        MemoryAdapter.server = {("p1", "r1"): ["1.21.3"], ("p1", "r2"): ["1.21.3"]}
+
+    def _restore(self) -> None:
+        registry._REGISTRY.clear()
+        registry._REGISTRY.update(self._snapshot)
+        i18n.set_language("en")
+
+    def _run(self, argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                code = main(argv)
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _argv(self, *extra):
+        return [
+            "--target",
+            "1.21.4",
+            "--sources",
+            "1.21.3",
+            "--platform",
+            "memory",
+            "--json",
+            "--lang",
+            "en",
+            "--no-log",
+            *extra,
+        ]
+
+    def test_stdout_is_only_json(self) -> None:
+        code, stdout, stderr = self._run(self._argv("--dry-run"))
+        document = json.loads(stdout)  # 整份 stdout 必须是一个合法文档
+        self.assertEqual(code, 0)
+        self.assertEqual(document["mode"], "apply")
+        self.assertTrue(document["dry_run"])
+        self.assertTrue(document["ok"])
+        self.assertEqual(document["exit_code"], 0)
+        # 人类可读的进度（带 → 的逐条输出）去了 stderr，不在 stdout 里。
+        self.assertIn("→", stderr)
+        self.assertNotIn("→", stdout)
+
+    def test_dry_run_reports_planned_releases(self) -> None:
+        _, stdout, _ = self._run(self._argv("--dry-run"))
+        document = json.loads(stdout)
+        releases = document["platforms"][0]["releases"]
+        self.assertEqual([item["result"] for item in releases], ["planned", "planned"])
+        self.assertEqual(releases[0]["from"], ["1.21.3"])
+        self.assertEqual(releases[0]["to"], ["1.21.3", "1.21.4"])
+        self.assertEqual(document["totals"]["planned"], 2)
+        self.assertEqual(document["totals"]["releases"], 2)
+        self.assertEqual(MemoryAdapter.writes, [])
+
+    def test_apply_reports_results_and_totals(self) -> None:
+        code, stdout, _ = self._run(self._argv("--yes"))
+        document = json.loads(stdout)
+        self.assertEqual(code, 0)
+        self.assertFalse(document["dry_run"])
+        self.assertEqual(document["totals"]["success"], 2)
+        self.assertEqual(document["totals"]["failed"], 0)
+        for item in document["platforms"][0]["releases"]:
+            self.assertEqual(item["result"], "success")
+            self.assertTrue(item["verified"])
+        self.assertEqual(document["platforms"][0]["account"], "memory-account")
+        self.assertEqual(document["platforms"][0]["status"], "ready")
+
+    def test_failures_are_visible_in_the_document(self) -> None:
+        MemoryAdapter.failures = {"r2": KeyError("game_versions")}
+        code, stdout, _ = self._run(self._argv("--yes"))
+        document = json.loads(stdout)
+        self.assertEqual(code, 1)
+        self.assertFalse(document["ok"])
+        self.assertEqual(document["exit_code"], 1)
+        results = {
+            item["release_id"]: item["result"]
+            for item in document["platforms"][0]["releases"]
+        }
+        self.assertEqual(results, {"r1": "success", "r2": "error"})
+        failed = next(
+            item
+            for item in document["platforms"][0]["releases"]
+            if item["release_id"] == "r2"
+        )
+        self.assertIn("game_versions", failed["error"])
+
+    def test_targets_and_sources_are_echoed(self) -> None:
+        _, stdout, _ = self._run(self._argv("--dry-run"))
+        document = json.loads(stdout)
+        self.assertEqual(document["targets"], ["1.21.4"])
+        self.assertEqual(document["sources"], ["1.21.3"])
+
+    def test_truncation_is_reported(self) -> None:
+        _, stdout, stderr = self._run(self._argv("--dry-run", "--limit", "1"))
+        document = json.loads(stdout)
+        self.assertEqual(document["truncated"], {"kept": 1, "dropped": 1})
+        self.assertIn("--limit", stderr)
+        # 两个都还在文档里：执行的那个是 planned，被截掉的那个明确标成 skipped。
+        results = {
+            item["release_id"]: item["result"]
+            for item in document["platforms"][0]["releases"]
+        }
+        self.assertEqual(results, {"r1": "planned", "r2": "skipped"})
+        dropped = next(
+            item
+            for item in document["platforms"][0]["releases"]
+            if item["release_id"] == "r2"
+        )
+        self.assertEqual(dropped["reason"], "truncated")
+        self.assertEqual(document["totals"]["planned"], 1)
+        self.assertEqual(document["totals"]["skipped"], 1)
+
+    def test_document_is_pure_ascii_even_in_chinese(self) -> None:
+        # 机器的输入通道不该被终端编码左右：非 ASCII 一律转义成 \uXXXX。
+        code, stdout, stderr = self._run(
+            [
+                "--target",
+                "1.21.4",
+                "--sources",
+                "1.21.3",
+                "--platform",
+                "curseforge",
+                "--curseforge-statuses",
+                "approved",
+                "--json",
+                "--lang",
+                "zh",
+                "--no-log",
+            ]
+        )
+        self.assertEqual(code, 2)
+        self.assertTrue(stdout.isascii(), stdout)
+        document = json.loads(stdout)
+        # 解析回来仍是中文，说明转义没丢信息。
+        self.assertIn("数字", document["warnings"][0])
+        self.assertIn("数字", stderr)  # 人类可读的那份照旧是中文
+
+    def test_without_json_stdout_is_human_text(self) -> None:
+        code, stdout, _ = self._run(
+            [
+                "--target",
+                "1.21.4",
+                "--sources",
+                "1.21.3",
+                "--platform",
+                "memory",
+                "--dry-run",
+                "--lang",
+                "en",
+                "--no-log",
+            ]
+        )
+        self.assertEqual(code, 0)
+        with self.assertRaises(json.JSONDecodeError):
+            json.loads(stdout)
 
 
 if __name__ == "__main__":

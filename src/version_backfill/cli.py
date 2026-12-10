@@ -20,6 +20,7 @@ from .platforms import (
     available,
     get_platform,
 )
+from .report import ReleaseReport, Report
 from .undo import UndoError, attempted_count, load_records, undoable_events
 from .util import split_values
 
@@ -104,6 +105,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=t("cli.arg.limit"),
     )
     parser.add_argument(
+        "--json",
+        action="store_true",
+        help=t("cli.arg.json"),
+    )
+    parser.add_argument(
         "--log",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -152,26 +158,35 @@ def _selection(args: argparse.Namespace) -> list[str]:
     return [args.platform]
 
 
-def _build_adapters(args: argparse.Namespace, audit: AuditLog) -> list[PlatformAdapter]:
+def _build_adapters(
+    args: argparse.Namespace, audit: AuditLog, report: Report
+) -> list[PlatformAdapter]:
     adapters: list[PlatformAdapter] = []
     for key in _selection(args):
         adapter = get_platform(key)(args)
+        entry = report.platform(adapter.key, adapter.title)
         try:
             label = adapter.prepare()
         except Exception as exc:
-            audit.event("platform_skip", platform=adapter.key, error=_describe_error(exc))
+            message = _describe_error(exc)
+            entry.status = "unavailable" if args.platform == key else "skipped"
+            entry.error = message
+            report.warn(f"{adapter.title}: {message}")
+            audit.event("platform_skip", platform=adapter.key, error=message)
             if args.platform == key:
                 print(
-                    t("platform.init_failed", title=adapter.title, error=_describe_error(exc)),
+                    t("platform.init_failed", title=adapter.title, error=message),
                     file=sys.stderr,
                 )
                 return []
             print(
-                t("platform.skip", title=adapter.title, error=_describe_error(exc)),
+                t("platform.skip", title=adapter.title, error=message),
                 file=sys.stderr,
             )
             continue
         adapter.account = label
+        entry.status = "ready"
+        entry.account = label
         audit.event("platform_ready", platform=adapter.key, account=label)
         print(t("platform.account", title=adapter.title, account=label))
         adapters.append(adapter)
@@ -179,9 +194,13 @@ def _build_adapters(args: argparse.Namespace, audit: AuditLog) -> list[PlatformA
 
 
 def _resolve_targets(
-    adapter: PlatformAdapter, targets: tuple[str, ...], audit: AuditLog
+    adapter: PlatformAdapter,
+    targets: tuple[str, ...],
+    audit: AuditLog,
+    report: Report,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """按平台版本表区分存在/缺失的目标版本；缺失只提示，不当作失败。"""
+    entry = report.platform(adapter.key, adapter.title)
     try:
         catalog = adapter.known_versions()
     except (PlatformError, ApiError) as exc:
@@ -190,13 +209,17 @@ def _resolve_targets(
             t("platform.versions_unavailable", title=adapter.title, error=exc),
             file=sys.stderr,
         )
+        entry.targets_available = list(targets)
         return tuple(targets), ()
 
     if catalog is None:
+        entry.targets_available = list(targets)
         return tuple(targets), ()
 
     missing = tuple(target for target in targets if target not in catalog)
     available = tuple(target for target in targets if target in catalog)
+    entry.targets_available = list(available)
+    entry.targets_missing = list(missing)
     if missing:
         audit.event("target_missing", platform=adapter.key, missing=list(missing))
         print(
@@ -210,18 +233,22 @@ def _resolve_targets(
     return available, missing
 
 
-def _collect(entries, query: Query, audit: AuditLog):
+def _collect(entries, query: Query, audit: AuditLog, report: Report):
     plans = []
     for adapter, known in entries:
         scoped = replace(query, targets=tuple(known))
+        entry = report.platform(adapter.key, adapter.title)
         try:
             projects = adapter.projects()
-        except (PlatformError, ApiError) as exc:
+        except Exception as exc:
+            message = _describe_error(exc)
             audit.event(
-                "platform_error", platform=adapter.key, stage="projects", error=str(exc)
+                "platform_error", platform=adapter.key, stage="projects", error=message
             )
+            report.warn(f"{adapter.title}: {message}")
+            entry.error = message
             print(
-                t("platform.projects_failed", title=adapter.title, error=exc),
+                t("platform.projects_failed", title=adapter.title, error=message),
                 file=sys.stderr,
             )
             continue
@@ -232,23 +259,33 @@ def _collect(entries, query: Query, audit: AuditLog):
         for project in projects:
             try:
                 candidates.extend(adapter.candidates(project, scoped))
-            except (PlatformError, ApiError) as exc:
+            except Exception as exc:
+                message = _describe_error(exc)
                 audit.event(
                     "project_error",
                     platform=adapter.key,
                     project_id=project.id,
                     project=project.title,
-                    error=str(exc),
+                    error=message,
                 )
+                report.warn(message)
                 print(
                     t(
                         "project.skipped",
                         title=adapter.title,
                         project=project.title,
-                        error=exc,
+                        error=message,
                     ),
                     file=sys.stderr,
                 )
+        for candidate in candidates:
+            item = report.release(adapter.key, candidate.release.id)
+            item.project_id = candidate.project.id
+            item.project = candidate.project.title
+            item.release = candidate.release.label
+            item.url = candidate.url
+            item.before = tuple(candidate.release.current)
+            item.after = tuple(candidate.planned)
         audit.event(
             "platform_scan",
             platform=adapter.key,
@@ -356,12 +393,13 @@ def _truncate(plans, limit: int):
     return kept, dropped
 
 
-def _apply(plans, audit: AuditLog) -> int:
+def _apply(plans, audit: AuditLog, report: Report) -> int:
     stats: list[tuple[str, int, int]] = []
     for adapter, _, candidates in plans:
         success = 0
         failed = 0
         for candidate in candidates:
+            item = report.release(adapter.key, candidate.release.id)
             print(f"\n→ [{adapter.title}] {candidate.project.title} / {candidate.release.label}")
             audit.event(
                 "apply_start",
@@ -376,23 +414,30 @@ def _apply(plans, audit: AuditLog) -> int:
                 # 单个 release 的意外错误（例如上游返回的结构变了）不应中断整批；
                 # 记下来、继续处理下一条，最后统一汇报。
                 failed += 1
-                print(t("apply.failed", error=_describe_error(exc)))
+                message = _describe_error(exc)
+                item.result = "error"
+                item.error = message
+                print(t("apply.failed", error=message))
                 audit.event(
                     "apply_result",
                     platform=adapter.key,
                     project_id=candidate.project.id,
                     release_id=candidate.release.id,
                     result="error",
-                    error=_describe_error(exc),
+                    error=message,
                 )
                 continue
             try:
                 verified = adapter.verify(candidate)
             except Exception as exc:  # 读回失败不应掩盖写入结果
-                print(t("apply.verify_error", error=_describe_error(exc)))
+                message = _describe_error(exc)
+                print(t("apply.verify_error", error=message))
+                item.error = message
                 verified = None
             if verified:
                 success += 1
+                item.result = "success"
+                item.verified = True
                 print(t("apply.success", planned=", ".join(candidate.planned)))
                 audit.event(
                     "apply_result",
@@ -405,6 +450,8 @@ def _apply(plans, audit: AuditLog) -> int:
                 )
             elif verified is False:
                 failed += 1
+                item.result = "verification_failed"
+                item.verified = False
                 print(t("apply.verify_pending"))
                 audit.event(
                     "apply_result",
@@ -417,6 +464,7 @@ def _apply(plans, audit: AuditLog) -> int:
                 )
             else:
                 success += 1
+                item.result = "submitted"
                 audit.event(
                     "apply_result",
                     platform=adapter.key,
@@ -511,7 +559,7 @@ def _preview_undo(plans: list[_UndoPlan]) -> None:
         print(f"  [{plan.adapter.title}] {release}  {payload}")
 
 
-def _apply_undo(plans: list[_UndoPlan], audit: AuditLog) -> int:
+def _apply_undo(plans: list[_UndoPlan], audit: AuditLog, report: Report) -> int:
     order: list[PlatformAdapter] = []
     for plan in plans:
         if not any(plan.adapter is adapter for adapter in order):
@@ -525,6 +573,7 @@ def _apply_undo(plans: list[_UndoPlan], audit: AuditLog) -> int:
             event = plan.event
             project_id = str(event.get("project_id") or "")
             release_id = str(event.get("release_id") or "")
+            item = report.release(adapter.key, release_id)
             print(t("undo.applying", title=adapter.title, release=_release_label(event)))
             audit.event(
                 "undo_start",
@@ -537,14 +586,17 @@ def _apply_undo(plans: list[_UndoPlan], audit: AuditLog) -> int:
                 adapter.write_versions(project_id, release_id, plan.restore)
             except Exception as exc:
                 failed += 1
-                print(t("apply.failed", error=_describe_error(exc)))
+                message = _describe_error(exc)
+                item.result = "error"
+                item.error = message
+                print(t("apply.failed", error=message))
                 audit.event(
                     "undo_result",
                     platform=adapter.key,
                     project_id=project_id,
                     release_id=release_id,
                     result="error",
-                    error=_describe_error(exc),
+                    error=message,
                 )
                 continue
             try:
@@ -552,10 +604,14 @@ def _apply_undo(plans: list[_UndoPlan], audit: AuditLog) -> int:
                     project_id, release_id, plan.expected, plan.hints
                 )
             except Exception as exc:  # 读回失败不应掩盖写入结果
-                print(t("apply.verify_error", error=_describe_error(exc)))
+                message = _describe_error(exc)
+                print(t("apply.verify_error", error=message))
+                item.error = message
                 verified = None
             if verified:
                 success += 1
+                item.result = "success"
+                item.verified = True
                 print(t("undo.success", tags=join(plan.expected)))
                 audit.event(
                     "undo_result",
@@ -568,6 +624,8 @@ def _apply_undo(plans: list[_UndoPlan], audit: AuditLog) -> int:
                 )
             elif verified is False:
                 failed += 1
+                item.result = "verification_failed"
+                item.verified = False
                 print(t("apply.verify_pending"))
                 audit.event(
                     "undo_result",
@@ -580,6 +638,7 @@ def _apply_undo(plans: list[_UndoPlan], audit: AuditLog) -> int:
                 )
             else:
                 success += 1
+                item.result = "submitted"
                 audit.event(
                     "undo_result",
                     platform=adapter.key,
@@ -609,7 +668,8 @@ def _apply_undo(plans: list[_UndoPlan], audit: AuditLog) -> int:
     return 0 if all(bad == 0 for _, _, bad in stats) else 1
 
 
-def _undo(args: argparse.Namespace, audit: AuditLog) -> int:
+def _undo(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
+    report.source = os.path.abspath(args.undo)
     try:
         records = load_records(args.undo)
     except UndoError as exc:
@@ -617,6 +677,7 @@ def _undo(args: argparse.Namespace, audit: AuditLog) -> int:
             t("undo.error.cannot_read", path=args.undo, error=exc),
             file=sys.stderr,
         )
+        report.warn(str(exc))
         audit.event("undo_error", error=str(exc))
         return 2
 
@@ -625,7 +686,7 @@ def _undo(args: argparse.Namespace, audit: AuditLog) -> int:
         "session_start",
         mode="undo",
         platforms=_selection(args),
-        source=os.path.abspath(args.undo),
+        source=report.source,
         attempted=attempted_count(records),
         undoable=len(events),
         dry_run=args.dry_run,
@@ -636,24 +697,39 @@ def _undo(args: argparse.Namespace, audit: AuditLog) -> int:
         audit.event("result", candidates=0, mode="undo")
         return 0
 
-    adapters = {adapter.key: adapter for adapter in _build_adapters(args, audit)}
+    adapters = {
+        adapter.key: adapter for adapter in _build_adapters(args, audit, report)
+    }
     if not adapters:
+        report.warn(t("error.no_platform"))
         print(t("error.no_platform"), file=sys.stderr)
         return 1
 
     # --platform all 时不按平台过滤，这样日志里出现本版本不认识的平台也能提示出来。
     selection = None if args.platform == "all" else {args.platform}
 
-    def skip(reason: str, platform: str, event, **fields) -> None:
-        print(
-            t(
-                reason,
-                platform=platform,
-                release=_release_label(event),
-                **fields,
-            ),
-            file=sys.stderr,
+    def record(platform: str, event) -> ReleaseReport:
+        item = report.release(platform, str(event.get("release_id") or ""))
+        item.project_id = str(event.get("project_id") or "")
+        item.project = str(event.get("project") or "")
+        item.release = str(event.get("release") or "")
+        item.url = str(event.get("url") or "")
+        item.before = tuple(event.get("planned") or ())
+        item.after = tuple(event.get("current") or ())
+        return item
+
+    def skip(reason: str, platform: str, event, why: str = "", **fields) -> None:
+        message = t(
+            reason,
+            platform=platform,
+            release=_release_label(event),
+            **fields,
         )
+        print(message, file=sys.stderr)
+        item = record(platform, event)
+        item.result = "skipped"
+        item.reason = why or reason
+        report.warn(message)
 
     plans: list[_UndoPlan] = []
     for event in events:
@@ -662,12 +738,18 @@ def _undo(args: argparse.Namespace, audit: AuditLog) -> int:
             continue
         adapter = adapters.get(platform)
         if adapter is None:
-            skip("undo.skip_platform", platform, event)
+            skip("undo.skip_platform", platform, event, why="no_adapter")
             continue
         try:
             restore = dict(adapter.restore_payload(event))
         except Exception as exc:
-            skip("undo.skip_payload", platform, event, error=_describe_error(exc))
+            skip(
+                "undo.skip_payload",
+                platform,
+                event,
+                why="no_restore_payload",
+                error=_describe_error(exc),
+            )
             continue
 
         expected = tuple(event.get("current") or ())
@@ -684,11 +766,18 @@ def _undo(args: argparse.Namespace, audit: AuditLog) -> int:
                     hints,
                 )
             except Exception as exc:
-                skip("undo.skip_payload", platform, event, error=_describe_error(exc))
+                skip(
+                    "undo.skip_payload",
+                    platform,
+                    event,
+                    why="read_failed",
+                    error=_describe_error(exc),
+                )
                 continue
             if labels is None or labels != frozenset(planned):
-                skip("undo.skip_changed", platform, event)
+                skip("undo.skip_changed", platform, event, why="changed_since_write")
                 continue
+        record(platform, event)
         plans.append(_UndoPlan(adapter, event, restore, expected, hints))
 
     if not plans:
@@ -699,6 +788,11 @@ def _undo(args: argparse.Namespace, audit: AuditLog) -> int:
     if args.limit and len(plans) > args.limit:
         dropped = len(plans) - args.limit
         plans = plans[: args.limit]
+        report.truncated = {"kept": args.limit, "dropped": dropped}
+        report.mark_skipped(
+            {(plan.adapter.key, str(plan.event.get("release_id") or "")) for plan in plans},
+            "truncated",
+        )
         print(t("plan.truncated", kept=args.limit, dropped=dropped), file=sys.stderr)
         audit.event("truncated", limit=args.limit, dropped=dropped, mode="undo")
 
@@ -739,33 +833,39 @@ def _undo(args: argparse.Namespace, audit: AuditLog) -> int:
         active.append(plan)
 
     if not active:
+        report.warn(t("error.no_writable_platform"))
         print(t("error.no_writable_platform"), file=sys.stderr)
         return 1
-    return _apply_undo(active, audit)
+    return _apply_undo(active, audit, report)
 
 
-def _run(args: argparse.Namespace, audit: AuditLog) -> int:
+def _run(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
     # 平台专属参数的校验由各适配器负责，共享层不需要认识它们。
     for key in _selection(args):
         try:
             get_platform(key).validate_args(args)
         except UsageError as exc:
             print(exc, file=sys.stderr)
+            report.warn(str(exc))
             return 2
 
     if args.undo:
-        return _undo(args, audit)
+        return _undo(args, audit, report)
 
     targets = _parse_targets(args.target)
     if not targets:
         print(t("error.empty_target"), file=sys.stderr)
+        report.warn(t("error.empty_target"))
         return 2
     sources = frozenset(split_values(args.sources))
     if not sources:
         print(t("error.empty_sources"), file=sys.stderr)
+        report.warn(t("error.empty_sources"))
         return 2
 
     args.targets = tuple(targets)
+    report.targets = list(args.targets)
+    report.sources = sorted(sources)
     query = Query(targets=args.targets, sources=sources)
 
     audit.event(
@@ -778,8 +878,9 @@ def _run(args: argparse.Namespace, audit: AuditLog) -> int:
         limit=args.limit,
     )
 
-    adapters = _build_adapters(args, audit)
+    adapters = _build_adapters(args, audit, report)
     if not adapters:
+        report.warn(t("error.no_platform"))
         print(t("error.no_platform"), file=sys.stderr)
         return 1
 
@@ -790,7 +891,7 @@ def _run(args: argparse.Namespace, audit: AuditLog) -> int:
 
     resolved = []
     for adapter in adapters:
-        known, missing = _resolve_targets(adapter, args.targets, audit)
+        known, missing = _resolve_targets(adapter, args.targets, audit, report)
         adapter.targets = list(known)
         resolved.append((adapter, known, missing))
 
@@ -807,15 +908,25 @@ def _run(args: argparse.Namespace, audit: AuditLog) -> int:
             t("error.target_missing_everywhere", versions=join(args.targets)),
             file=sys.stderr,
         )
+        report.warn(t("error.target_missing_everywhere", versions=join(args.targets)))
         audit.event("result", candidates=0, error="no_target_version")
         return 1
 
     plans = _collect(
-        [(adapter, known) for adapter, known, _ in resolved], query, audit
+        [(adapter, known) for adapter, known, _ in resolved], query, audit, report
     )
     if args.limit:
         plans, dropped = _truncate(plans, args.limit)
         if dropped:
+            report.truncated = {"kept": args.limit, "dropped": dropped}
+            report.mark_skipped(
+                {
+                    (adapter.key, candidate.release.id)
+                    for adapter, _, candidates in plans
+                    for candidate in candidates
+                },
+                "truncated",
+            )
             print(
                 t("plan.truncated", kept=args.limit, dropped=dropped),
                 file=sys.stderr,
@@ -874,23 +985,49 @@ def _run(args: argparse.Namespace, audit: AuditLog) -> int:
         active.append((adapter, project_count, candidates))
 
     if not active:
+        report.warn(t("error.no_writable_platform"))
         print(t("error.no_writable_platform"), file=sys.stderr)
         return 1
 
-    return _apply(active, audit)
+    return _apply(active, audit, report)
+
+
+def _emit_json(report: Report, exit_code: int, stream) -> None:
+    """把结果写成一份 JSON 文档；stdout 上只出现这一份东西。
+
+    ``ensure_ascii=True`` 是有意的：机器的输入通道不该被终端编码左右。中文文案会以
+    ``\\uXXXX`` 转义写出，任何 JSON 解析器都会还原成原字符；如果直接写 UTF-8，在
+    cp1252 之类的句柄上会被 ``errors="replace"`` 静默换成 ``?``，把数据弄坏。
+    """
+    document = json.dumps(report.as_dict(exit_code), ensure_ascii=True, indent=2)
+    print(document, file=stream)
 
 
 def main(argv: list[str] | None = None) -> int:
     # stdio 由 parse_args 在解析前配置好（帮助与报错也在那时输出）。
     args = parse_args(argv)
 
+    # --json 的约定：stdout 上只有最后那一份 JSON 文档。人类可读的进度（以及交互
+    # 提问，input() 写的就是 sys.stdout）全部改道 stderr，这样 `| jq` 永远拿到合法
+    # 的输入。真正的 stdout 留到最后再写。
+    real_stdout = sys.stdout
+    if args.json:
+        sys.stdout = sys.stderr
+
     log_path = args.log_file or default_log_path()
     audit = AuditLog(log_path, enabled=args.log)
+    report = Report(
+        mode="undo" if args.undo else "apply",
+        dry_run=bool(args.dry_run),
+        log_path=os.path.abspath(audit.path) if audit.enabled else "",
+        source=args.undo or "",
+    )
     if audit.enabled:
         print(t("log.path", path=os.path.abspath(audit.path)))
 
+    code = 1
     try:
-        code = _run(args, audit)
+        code = _run(args, audit, report)
     except KeyboardInterrupt:
         audit.event("interrupted")
         raise
@@ -902,3 +1039,6 @@ def main(argv: list[str] | None = None) -> int:
         return code
     finally:
         audit.close()
+        if args.json:
+            sys.stdout = real_stdout
+            _emit_json(report, code, real_stdout)

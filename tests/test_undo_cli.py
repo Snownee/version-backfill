@@ -216,6 +216,55 @@ class UndoCommandTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("not visible on read-back", out)
 
+    def test_json_document_describes_the_restore(self) -> None:
+        path = self._apply_log()
+        code, stdout, stderr = self._run(
+            [
+                "--undo",
+                path,
+                "--platform",
+                "memory",
+                "--yes",
+                "--json",
+                "--no-log",
+                "--lang",
+                "en",
+            ]
+        )
+        self.assertEqual(code, 0, stderr)
+        document = json.loads(stdout)
+        self.assertEqual(document["mode"], "undo")
+        self.assertEqual(document["source"], os.path.abspath(path))
+        self.assertTrue(document["ok"])
+        release = document["platforms"][0]["releases"][0]
+        self.assertEqual(release["result"], "success")
+        self.assertEqual(release["from"], ["1.21.3", "1.21.4"])
+        self.assertEqual(release["to"], ["1.21.3"])
+
+    def test_json_document_marks_skipped_releases_with_a_reason(self) -> None:
+        MemoryAdapter.server = {("p1", "r1"): ["1.21.3", "1.21.4", "1.21.5"]}
+        path = self._apply_log()
+        code, stdout, _ = self._run(
+            [
+                "--undo",
+                path,
+                "--platform",
+                "memory",
+                "--yes",
+                "--json",
+                "--no-log",
+                "--lang",
+                "en",
+            ]
+        )
+        self.assertEqual(code, 0)
+        document = json.loads(stdout)
+        release = document["platforms"][0]["releases"][0]
+        self.assertEqual(release["result"], "skipped")
+        self.assertEqual(release["reason"], "changed_since_write")
+        self.assertEqual(document["totals"]["skipped"], 1)
+        self.assertEqual(MemoryAdapter.writes, [])
+
 
 if __name__ == "__main__":
     unittest.main()

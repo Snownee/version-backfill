@@ -88,6 +88,7 @@ no platform is left. The default project type is `mod`; use `--types all` for ev
 | `--target` | **Required unless `--undo`.** Version to add; repeatable or comma separated |
 | `--sources` | **Required unless `--undo`.** Versions treated as already supported, comma separated |
 | `--limit N` | Only process the first N releases (default: no limit) |
+| `--json` | Print one JSON document on stdout (progress moves to stderr) |
 | `--undo LOG` | Restore the tags recorded in `LOG` instead of backfilling |
 | `--force` | With `--undo`: restore even if the release changed since the original write |
 | `--types` | Project type (default `mod`); `all` means every type |
@@ -172,6 +173,75 @@ What it does, and does not do:
   by name, preferring the type used at write time.
 - `--undo` writes its own operation log, so a rollback is auditable too.
 
+## Machine-readable output
+
+`--json` turns the run into a single JSON document on **stdout**. Everything a human would
+read — progress lines, warnings, the confirmation prompt — moves to stderr, so `| jq` (or a
+CI step) always receives one valid document and nothing else:
+
+```powershell
+version-backfill --target 1.21.4 --sources 1.21.3 --dry-run --json | jq .totals
+version-backfill --undo <log> --json --yes | jq '.platforms[].releases[] | select(.result != "success")'
+```
+
+The document describes both `apply` and `--undo` runs:
+
+```json
+{
+  "version": "0.4.0",
+  "mode": "apply",
+  "dry_run": false,
+  "ok": false,
+  "exit_code": 1,
+  "log": "C:\\...\\logs\\version_backfill\\20261211-041714-68548.jsonl",
+  "source": null,
+  "targets": ["1.21.4"],
+  "sources": ["1.21.3"],
+  "truncated": null,
+  "warnings": ["Modrinth: MODRINTH_TOKEN is required, or name the account with --modrinth-user"],
+  "totals": {"releases": 2, "success": 1, "failed": 1, "skipped": 0, "planned": 0, "pending": 0},
+  "platforms": [
+    {
+      "key": "modrinth",
+      "title": "Modrinth",
+      "account": "someone (AbCdEf12)",
+      "status": "ready",
+      "targets": {"available": ["1.21.4"], "missing": []},
+      "counts": {"success": 1, "failed": 1, "skipped": 0, "planned": 0, "pending": 0},
+      "releases": [
+        {
+          "project_id": "proj-1",
+          "project": "Demo",
+          "release_id": "v1",
+          "release": "1.0",
+          "url": "https://modrinth.com/mod/demo/version/1.0",
+          "from": ["1.21.3"],
+          "to": ["1.21.3", "1.21.4"],
+          "result": "success",
+          "verified": true,
+          "error": null,
+          "reason": null
+        }
+      ]
+    }
+  ]
+}
+```
+
+Reading it:
+
+- `exit_code` is the process exit code and `ok` is `exit_code == 0`, so a script does not
+  have to re-derive success from the body.
+- `releases[].result` is one of `planned` (dry-run), `success`, `submitted` (written but the
+  read-back was unavailable), `verification_failed`, `error`, or `skipped` — with a
+  machine-readable `reason` (`truncated`, `changed_since_write`, `no_adapter`,
+  `no_restore_payload`, `read_failed`).
+- `from` is the tag list recorded before this run's write, `to` what it writes.
+- The document is pure ASCII (`\uXXXX` escapes for non-English text), so a console or pipe
+  with a legacy encoding cannot corrupt it — a real risk on Windows.
+- Usage errors that argparse catches before the run starts (missing `--target`, ...) still
+  print to stderr and exit 2 without a document, so validate them separately.
+
 ## Operation log
 
 Enabled by default; every run writes one JSON Lines file:
@@ -203,6 +273,7 @@ src/version_backfill/
   http.py                JSON / multipart requests, rate-limit retries
   i18n.py                Message catalog (English/Simplified Chinese) and language detection
   models.py              Project / Release / Candidate / Query
+  report.py              Structured run result (the --json document)
   util.py                Small shared parsers (comma lists, project types, dedupe)
   undo.py                Reading an operation log back into restore entries
   _version.py            Single source of the version number

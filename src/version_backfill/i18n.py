@@ -111,6 +111,11 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "cautious first run",
         "zh": "只处理前 N 个版本/文件（默认不限）；适合第一次小步试",
     },
+    "cli.arg.json": {
+        "en": "Print one JSON document on stdout (progress moves to stderr) for "
+        "scripts and CI",
+        "zh": "在 stdout 上输出一份 JSON（进度改走 stderr），便于脚本和 CI 消费",
+    },
     "cli.arg.log": {
         "en": "Write a JSONL operation log (enabled by default)",
         "zh": "写入 JSONL 操作日志（默认开启）",
