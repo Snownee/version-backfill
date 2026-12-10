@@ -10,6 +10,7 @@ import json
 import os
 import time
 import urllib.parse
+from typing import Any, Iterable, Mapping
 
 from ..http import ApiError, post_multipart, request_json
 from ..i18n import t
@@ -59,6 +60,10 @@ def _dedupe(values):
 class CurseForgePlatform(PlatformAdapter):
     key = "curseforge"
     title = "CurseForge"
+
+    #: 后台索引有延迟，写完之后要等几秒才读得到。
+    verify_attempts = 5
+    verify_delay = 1.5
 
     def __init__(self, args) -> None:
         super().__init__(args)
@@ -207,6 +212,8 @@ class CurseForgePlatform(PlatformAdapter):
                     ),
                     planned=tuple(planned_names),
                     payload={"fileID": int(row["id"]), "gameVersions": planned_ids},
+                    # 还原 = 把 gameVersions 换回写入前的那组 ID（含原 environment）。
+                    revert={"fileID": int(row["id"]), "gameVersions": list(current_ids)},
                     url=f"https://www.curseforge.com/minecraft/{project.kind}/{project.slug}/files/{row['id']}",
                     note=note,
                 )
@@ -311,12 +318,15 @@ class CurseForgePlatform(PlatformAdapter):
         self._env_cache[slug] = names
         return names
 
-    def apply(self, candidate: Candidate) -> None:
+    def write_versions(
+        self, project_id: str, release_id: str, payload: Mapping[str, Any]
+    ) -> None:
+        """POST update-file：gameVersions 是全量替换，必须带上 environment。"""
         try:
             post_multipart(
-                f"{SITE_BASE}/api/projects/{candidate.project.id}/update-file",
+                f"{SITE_BASE}/api/projects/{project_id}/update-file",
                 "metadata",
-                dict(candidate.payload),
+                dict(payload),
                 headers=self._headers(),
             )
         except ApiError as exc:
@@ -326,6 +336,21 @@ class CurseForgePlatform(PlatformAdapter):
                 ) from None
             raise
 
+    def read_versions(
+        self, project_id: str, release_id: str, hint_ids: Iterable[int] = ()
+    ) -> frozenset[str] | None:
+        """读回一个文件的 gameVersions 标签。
+
+        ``hint_ids`` 会变成后台的 gameVersions 过滤条件（any-match），只是省请求；
+        无论怎么过滤，最后都按文件 ID 定位。
+        """
+        hints = sorted({int(item) for item in hint_ids})
+        filters = {"gameVersions": hints} if hints else {}
+        for row in self._project_files(int(project_id), filters):
+            if int(row["id"]) == int(release_id):
+                return frozenset(entry["Label"] for entry in row.get("gameVersions") or [])
+        return None
+
     def verify(self, candidate: Candidate) -> bool:
         """读回校验：``gameVersions`` 是全量替换语义，所以要求计划值全部出现。
 
@@ -333,23 +358,52 @@ class CurseForgePlatform(PlatformAdapter):
         掉了但目标标签写进去了。``planned`` 已经包含 ``current``，因此
         ``planned ⊆ 读回`` 同时覆盖“目标补上了”和“旧标签没丢”。
         """
-        expected = set(candidate.planned)
-        target_ids = sorted(
-            {int(item["id"]) for target in self.targets for item in self.by_name.get(target, [])}
+        return self.matches(
+            candidate.project.id,
+            candidate.release.id,
+            candidate.planned,
+            self.version_ids(self.targets),
         )
-        for attempt in range(5):
-            try:
-                rows = self._project_files(int(candidate.project.id), {"gameVersions": target_ids})
-            except ApiError:
-                rows = []
-            match = next((row for row in rows if int(row["id"]) == int(candidate.release.id)), None)
-            if match:
-                labels = {entry["Label"] for entry in match.get("gameVersions") or []}
-                if expected <= labels:
-                    return True
-            if attempt < 4:
-                time.sleep(1.5)
-        return False
+
+    def version_ids(self, names: Iterable[str]) -> list[int]:
+        """把版本名换成本平台的版本 ID（同一名字可能对应多个类型）。"""
+        return sorted(
+            {int(item["id"]) for name in names for item in self.by_name.get(name, [])}
+        )
+
+    def reconstruct_restore(self, event: Mapping[str, Any]) -> Mapping[str, Any]:
+        """旧日志没有 ``revert``：按名字反推 ID，类型优先沿用当时写入的类型。"""
+        labels = list(event.get("current") or ())
+        reference = {
+            int(item)
+            for item in (event.get("payload") or {}).get("gameVersions") or ()
+            if isinstance(item, int)
+        }
+        types = {
+            int(self.by_id[item]["gameVersionTypeID"])
+            for item in reference
+            if item in self.by_id
+        }
+        ids: list[int] = []
+        for label in labels:
+            options = self.by_name.get(label) or []
+            chosen = next(
+                (
+                    item
+                    for item in options
+                    if int(item["gameVersionTypeID"]) in types
+                ),
+                options[0] if options else None,
+            )
+            if chosen is None:
+                raise PlatformError(
+                    t("curseforge.error.version_missing", version=label)
+                )
+            ids.append(int(chosen["id"]))
+        return {
+            "fileID": int(event.get("release_id") or 0),
+            "gameVersions": _dedupe(ids),
+        }
 
     def describe_environment(self, candidate: Candidate) -> str:
         return candidate.note

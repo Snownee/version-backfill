@@ -74,14 +74,24 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "zh": "显示版本号并退出",
     },
     "cli.arg.target": {
-        "en": "Game version to add (required); repeat the option or separate values "
-        "with commas",
-        "zh": "要补上的游戏版本（必填）；可重复或用逗号分隔",
+        "en": "Game version to add (required unless --undo); repeat the option or "
+        "separate values with commas",
+        "zh": "要补上的游戏版本（--undo 之外必填）；可重复或用逗号分隔",
     },
     "cli.arg.sources": {
-        "en": "Source version treated as already supported (required), comma separated; "
-        "only releases already tagged with one of these are touched",
-        "zh": "视为“已支持”的源版本（必填），逗号分隔；只处理已经带有这些版本的发布",
+        "en": "Source version treated as already supported (required unless --undo), "
+        "comma separated; only releases already tagged with one of these are touched",
+        "zh": "视为“已支持”的源版本（--undo 之外必填），逗号分隔；只处理已经带有这些版本的发布",
+    },
+    "cli.arg.undo": {
+        "en": "Restore the version tags recorded in an operation log, instead of "
+        "backfilling; takes the path to a .jsonl log",
+        "zh": "不补版本，改为按操作日志把版本标签还原回写入前；参数是 .jsonl 日志路径",
+    },
+    "cli.arg.force": {
+        "en": "With --undo: restore even when the release no longer looks like it did "
+        "right after the original write",
+        "zh": "配合 --undo：即使该发布在写入之后又被改动过，也照样还原",
     },
     "cli.arg.types": {
         "en": "Project type: mod / modpack / resourcepack / shader, comma separated; "
@@ -226,10 +236,82 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "{title}: {ok} succeeded / {failed} failed",
         "zh": "{title} 成功 {ok} / 失败 {failed}",
     },
+    # 还原（--undo）
+    "undo.summary": {
+        "en": "\n{total} release(s) to restore from {path}:",
+        "zh": "\n将从日志还原 {total} 个版本/文件（{path}）：",
+    },
+    "undo.line": {
+        "en": "  {index}. {project} — {release}\n     now: {current}  →  restore to: {target}",
+        "zh": "  {index}. {project} — {release}\n     当前：{current}  →  还原为：{target}",
+    },
+    "undo.preview": {
+        "en": "\n[dry-run] nothing was sent; these restore requests would be made:",
+        "zh": "\n[dry-run] 未发送任何修改。实际还原时将发送：",
+    },
+    "undo.notice": {
+        "en": "\nThis restores the tag list recorded right before the original write; "
+        "no files are touched ({counts}).",
+        "zh": "\n将把版本标签还原成原始写入前记录的那一份，不会重新上传或改动文件（{counts}）。",
+    },
+    "undo.question": {
+        "en": "Restore these {total} release(s) to their previous tags? [y/N] ",
+        "zh": "是否把这 {total} 个版本/文件还原为原来的标签？[y/N] ",
+    },
+    "undo.applying": {
+        "en": "\n→ [{title}] restore {release}",
+        "zh": "\n→ [{title}] 还原 {release}",
+    },
+    "undo.success": {
+        "en": "   restored: {tags}",
+        "zh": "   已还原：{tags}",
+    },
+    "undo.done": {
+        "en": "\nRestore done: {stats}",
+        "zh": "\n还原完成：{stats}",
+    },
+    "undo.nothing": {
+        "en": "\nNothing to undo in that log.",
+        "zh": "\n该日志里没有需要还原的写入。",
+    },
+    "undo.nothing_selected": {
+        "en": "\nNothing left to restore.",
+        "zh": "\n没有可还原的内容。",
+    },
+    "undo.skip_platform": {
+        "en": "[{platform}] no usable adapter for this platform; {release} skipped.",
+        "zh": "[{platform}] 该平台不可用；{release} 已跳过。",
+    },
+    "undo.skip_payload": {
+        "en": "[{platform}] {release} skipped: {error}",
+        "zh": "[{platform}] {release} 跳过：{error}",
+    },
+    "undo.skip_changed": {
+        "en": "[{platform}] {release} was changed after the original write; skipped "
+        "(use --force to restore anyway).",
+        "zh": "[{platform}] {release} 在原始写入之后又被改动过，已跳过（确需还原请加 --force）。",
+    },
+    "undo.error.cannot_read": {
+        "en": "Error: cannot read the operation log {path}: {error}",
+        "zh": "错误：无法读取操作日志 {path}：{error}",
+    },
+    "undo.error.no_revert": {
+        "en": "the log has no restore payload for {release}; it was written by a "
+        "version that did not record one",
+        "zh": "日志里没有 {release} 的还原载荷；写入它的版本还没有记录这个字段",
+    },
     # 参数错误
     "error.empty_target": {
         "en": "Error: --target cannot be empty.",
         "zh": "错误：--target 不能为空。",
+    },
+    "error.missing_target_sources": {
+        "en": "--target and --sources are required (or use --undo LOG).",
+        "zh": "--target 与 --sources 必填（或改用 --undo LOG）。",
+    },
+    "error.undo_exclusive": {
+        "en": "--undo cannot be combined with --target/--sources.",
+        "zh": "--undo 不能与 --target/--sources 一起使用。",
     },
     "error.empty_sources": {
         "en": "Error: --sources cannot be empty.",

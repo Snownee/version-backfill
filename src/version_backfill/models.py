@@ -44,6 +44,8 @@ class Candidate:
     payload: Mapping[str, Any]
     url: str = ""
     note: str = ""
+    #: 把 release 还原到写入前状态的载荷（--undo 用）。空表示平台不记录。
+    revert: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

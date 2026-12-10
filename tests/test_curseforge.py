@@ -50,6 +50,7 @@ def _adapter(**overrides) -> CurseForgePlatform:
     for item in VERSIONS:
         adapter.by_name.setdefault(item["name"], []).append(item)
     adapter.targets = ["1.21.4"]
+    adapter.verify_delay = 0.0  # 别为了重试等 5 × 1.5 秒
     adapter._env_cache[PROJECT.slug] = ["Client", "Server"]
     return adapter
 
@@ -94,6 +95,13 @@ class CandidatesTests(unittest.TestCase):
             found = adapter.candidates(PROJECT, make_query())
         self.assertIn(200, dict(found[0].payload)["gameVersions"])
         self.assertNotIn(201, dict(found[0].payload)["gameVersions"])
+
+    def test_records_the_restore_payload(self) -> None:
+        adapter = _adapter()
+        with mock.patch.object(adapter, "_project_files", return_value=[dict(ROW)]):
+            found = adapter.candidates(PROJECT, make_query())
+        # 还原是“写入前那组 ID”，必须精确到 ID 而不是名字。
+        self.assertEqual(dict(found[0].revert), {"fileID": 5001, "gameVersions": [100]})
 
     def test_skips_rows_without_source_version(self) -> None:
         adapter = _adapter()
@@ -282,12 +290,80 @@ class VerifyTests(unittest.TestCase):
             with mock.patch("version_backfill.platforms.curseforge.time"):
                 self.assertFalse(self.adapter.verify(_candidate()))
 
-    def test_false_when_read_back_raises(self) -> None:
+    def test_read_back_error_propagates(self) -> None:
+        # 读回请求本身失败是“不知道结果”，不是“校验不通过”，交给上层区分处理。
         with mock.patch.object(
             self.adapter, "_project_files", side_effect=ApiError(500, "boom")
         ):
-            with mock.patch("version_backfill.platforms.curseforge.time"):
-                self.assertFalse(self.adapter.verify(_candidate()))
+            with self.assertRaises(ApiError):
+                self.adapter.verify(_candidate())
+
+
+class RestorePayloadTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.adapter = _adapter()
+
+    def test_logged_revert_is_used_verbatim(self) -> None:
+        event = {
+            "current": ["1.21.3"],
+            "revert": {"fileID": 5001, "gameVersions": [100]},
+            "release_id": "5001",
+        }
+        self.assertEqual(
+            dict(self.adapter.restore_payload(event)),
+            {"fileID": 5001, "gameVersions": [100]},
+        )
+
+    def test_old_log_reconstructs_ids_by_name_and_type(self) -> None:
+        # 没有 revert 的旧日志：1.21.3 有 type 1 / 2 两个 ID，应挑与当时写入同类型的。
+        event = {
+            "current": ["1.21.3", "Client"],
+            "payload": {"fileID": 5001, "gameVersions": [100, 300]},
+            "release_id": "5001",
+        }
+        self.assertEqual(
+            dict(self.adapter.restore_payload(event)),
+            {"fileID": 5001, "gameVersions": [100, 300]},
+        )
+
+    def test_old_log_falls_back_to_any_type(self) -> None:
+        event = {
+            "current": ["1.21.4"],
+            "payload": {"fileID": 5001, "gameVersions": [999]},  # 未知类型
+            "release_id": "5001",
+        }
+        self.assertEqual(
+            dict(self.adapter.restore_payload(event))["gameVersions"], [200]
+        )
+
+    def test_old_log_with_unknown_version_raises(self) -> None:
+        event = {"current": ["9.9"], "payload": {}, "release_id": "5001"}
+        with self.assertRaises(PlatformError):
+            self.adapter.restore_payload(event)
+
+
+class ReadVersionsTests(unittest.TestCase):
+    def test_locates_the_file_and_returns_labels(self) -> None:
+        adapter = _adapter()
+        with mock.patch.object(
+            adapter, "_project_files", return_value=[dict(ROW)]
+        ) as patched:
+            labels = adapter.read_versions("4242", "5001", (100, 200))
+        self.assertEqual(labels, frozenset({"1.21.3"}))
+        self.assertEqual(patched.call_args.args[1], {"gameVersions": [100, 200]})
+
+    def test_without_hints_the_filter_is_empty(self) -> None:
+        adapter = _adapter()
+        with mock.patch.object(
+            adapter, "_project_files", return_value=[dict(ROW)]
+        ) as patched:
+            adapter.read_versions("4242", "5001")
+        self.assertEqual(patched.call_args.args[1], {})
+
+    def test_unknown_file_is_none(self) -> None:
+        adapter = _adapter()
+        with mock.patch.object(adapter, "_project_files", return_value=[]):
+            self.assertIsNone(adapter.read_versions("4242", "5001"))
 
 
 class ApplyTests(unittest.TestCase):

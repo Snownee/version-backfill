@@ -74,6 +74,13 @@ class CandidatesTests(unittest.TestCase):
         self.assertEqual(candidate.release.current, ("1.21.3",))
         self.assertIn("/version/1.0", candidate.url)
 
+    def test_records_the_restore_payload(self) -> None:
+        with mock.patch(
+            "version_backfill.platforms.modrinth.request_json", return_value=VERSIONS
+        ):
+            found = self.adapter.candidates(PROJECT, make_query())
+        self.assertEqual(dict(found[0].revert), {"game_versions": ["1.21.3"]})
+
     def test_multiple_targets_are_merged_in_order(self) -> None:
         query = make_query(targets=("1.21.4", "1.21.5"))
         with mock.patch(
@@ -166,6 +173,48 @@ class KnownVersionsTests(unittest.TestCase):
             self.assertEqual(adapter.known_versions(), frozenset({"1.21.3", "1.21.4"}))
             adapter.known_versions()
         self.assertEqual(patched.call_count, 1)
+
+
+class RestorePayloadTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.adapter = _adapter()
+
+    def test_logged_revert_is_used_verbatim(self) -> None:
+        event = {
+            "current": ["1.21.3"],
+            "revert": {"game_versions": ["1.21.3"]},
+            "release_id": "v1",
+        }
+        self.assertEqual(
+            dict(self.adapter.restore_payload(event)), {"game_versions": ["1.21.3"]}
+        )
+
+    def test_old_log_falls_back_to_current(self) -> None:
+        event = {"current": ["1.21.3", "1.21.2"], "release_id": "v1"}
+        self.assertEqual(
+            dict(self.adapter.restore_payload(event)),
+            {"game_versions": ["1.21.3", "1.21.2"]},
+        )
+
+
+class ReadVersionsTests(unittest.TestCase):
+    def test_returns_a_set_of_labels(self) -> None:
+        adapter = _adapter()
+        with mock.patch(
+            "version_backfill.platforms.modrinth.request_json",
+            return_value={"game_versions": ["1.21.3", "1.21.4"]},
+        ):
+            self.assertEqual(
+                adapter.read_versions("proj-1", "v1"),
+                frozenset({"1.21.3", "1.21.4"}),
+            )
+
+    def test_missing_release_is_none(self) -> None:
+        adapter = _adapter()
+        with mock.patch(
+            "version_backfill.platforms.modrinth.request_json", return_value=None
+        ):
+            self.assertIsNone(adapter.read_versions("proj-1", "v1"))
 
 
 class ApplyTests(unittest.TestCase):

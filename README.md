@@ -68,6 +68,9 @@ version-backfill --target 1.21.4,1.21.5 --sources 1.21.3 --dry-run
 
 # 5. Non-interactive (a token must already be configured)
 version-backfill --target 1.21.4 --sources 1.21.3 --yes
+
+# 6. Changed your mind? Restore what an earlier run wrote (see "Undoing a run")
+version-backfill --undo logs/version_backfill/20261211-041714-68548.jsonl --dry-run
 ```
 
 A platform whose credentials are missing is skipped with a warning; the run fails only if
@@ -79,8 +82,10 @@ no platform is left. The default project type is `mod`; use `--types all` for ev
 |---|---|
 | `--version` | Print the version and exit |
 | `--platform all\|modrinth\|curseforge` | Platform to process (default `all`) |
-| `--target` | **Required.** Version to add; repeatable or comma separated |
-| `--sources` | **Required.** Versions treated as already supported, comma separated |
+| `--target` | **Required unless `--undo`.** Version to add; repeatable or comma separated |
+| `--sources` | **Required unless `--undo`.** Versions treated as already supported, comma separated |
+| `--undo LOG` | Restore the tags recorded in `LOG` instead of backfilling |
+| `--force` | With `--undo`: restore even if the release changed since the original write |
 | `--types` | Project type (default `mod`); `all` means every type |
 | `--dry-run` | Only print the requests that would be sent |
 | `--yes` | Skip the interactive confirmation |
@@ -111,7 +116,10 @@ visible in shell history and in the process list. The tool never logs a token, a
 |---|---|
 | `0` | Everything planned was applied and verified; or nothing needed changing; or the run was cancelled (dry-run included) |
 | `1` | A runtime failure: no usable platform, no target version on any platform, or at least one write/verification failure |
-| `2` | Usage error (bad or missing arguments) |
+| `2` | Usage error (bad or missing arguments, unreadable log) |
+
+`--undo` follows the same table: releases skipped by the safety net are reported but do
+not make the run fail, while a write or verification that fails does.
 
 ## Verification
 
@@ -125,6 +133,39 @@ reported as `verification_failed` and makes the run exit non-zero.
 If a platform's index lags, a write can succeed while the read-back still lags; the tool
 retries for a few seconds and then reports it rather than pretending it worked.
 
+## Undoing a run
+
+Every apply run records, for each release, the exact tag list it is about to replace. So a
+run can be rolled back from its own log:
+
+```powershell
+# Look at what would be restored
+version-backfill --undo logs/version_backfill/<time>-<pid>.jsonl --dry-run
+
+# Restore after confirmation
+version-backfill --undo logs/version_backfill/<time>-<pid>.jsonl
+
+# One platform only
+version-backfill --undo <log> --platform modrinth
+```
+
+What it does, and does not do:
+
+- Only releases that the run **actually attempted to write** are restored. Candidates that
+  were merely planned — a run you cancelled, or one that failed before writing — are
+  ignored, because nothing on the platform changed.
+- Restoring means sending back the tag list recorded *before* the original write. Nothing
+  is re-uploaded and no files are touched. Verification requires the read-back to equal
+  that recorded list exactly, not merely to contain it.
+- **Safety net:** if a release no longer looks like it did immediately after the original
+  write — a tag was added or removed by someone else in the meantime — it is skipped with
+  a warning. Restoring it anyway would silently throw that change away, so that needs
+  `--force`.
+- Logs written by versions that predate this feature have no recorded restore payload.
+  Modrinth is still restored exactly; CurseForge falls back to looking the version IDs up
+  by name, preferring the type used at write time.
+- `--undo` writes its own operation log, so a rollback is auditable too.
+
 ## Operation log
 
 Enabled by default; every run writes one JSON Lines file:
@@ -132,8 +173,9 @@ Enabled by default; every run writes one JSON Lines file:
 - Default path: `logs/version_backfill/<time>-<pid>.jsonl` (relative to the current directory).
 - `--log-file <path>` overrides it, `--no-log` disables it.
 - Records `session_start` (mode, platforms, target/source versions), `targets_resolved` /
-  `target_missing`, `platform_scan`, `candidate` (current tags, planned tags, payload),
-  `apply_start` / `apply_result`, and `session_end`.
+  `target_missing`, `platform_scan`, `candidate` (current tags, planned tags, payload and
+  the `revert` payload that `--undo` replays), `apply_start` / `apply_result`, and
+  `session_end`.
 - Dry-runs are logged too: `mode` is `dry-run` and no apply events appear.
 - No token is ever logged; payloads contain only version IDs and file IDs. The account
   name/id **is** logged, so treat the log as private data.
@@ -155,6 +197,7 @@ src/version_backfill/
   http.py                JSON / multipart requests, rate-limit retries
   i18n.py                Message catalog (English/Simplified Chinese) and language detection
   models.py              Project / Release / Candidate / Query
+  undo.py                Reading an operation log back into restore entries
   _version.py            Single source of the version number
   platforms/
     base.py              PlatformAdapter interface
@@ -167,13 +210,16 @@ run.py                   Run from a checkout without installing
 
 An adapter implements:
 
+- `write_versions(project_id, release_id, payload)`: send one tag write
+- `read_versions(project_id, release_id, hint_ids)`: read the current tags back
 - `prepare()`: validate credentials and return an account description
 - `projects()`: list the projects of the account
 - `candidates(project, query)`: find the releases that need tags
-- `apply(candidate)`: perform the change
-- `verify(candidate)`: read back and verify the change
 - optionally `known_versions()` (pre-check which tags the platform knows) and
   `add_arguments(parser)` (platform-specific flags)
+
+`apply`, verification and `--undo` are built on top of the two primitives, so a platform
+that can write and read back gets rollback for free.
 
 Current limitation, stated honestly: the shared CLI still validates the CurseForge and
 Modrinth flags itself, so adding a *new* platform today means touching `cli.py` as well.

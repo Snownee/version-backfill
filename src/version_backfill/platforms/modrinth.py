@@ -5,6 +5,7 @@ from __future__ import annotations
 import getpass
 import os
 import urllib.parse
+from typing import Any, Iterable, Mapping
 
 from ..http import ApiError, request_json
 from ..i18n import t
@@ -130,19 +131,39 @@ class ModrinthPlatform(PlatformAdapter):
                     ),
                     planned=tuple(planned),
                     payload={"game_versions": planned},
+                    # 还原 = 把 game_versions 换回写入前的那一份。
+                    revert={"game_versions": list(current)},
                     url=f"https://modrinth.com/{project.kind}/{project.slug}/version/{number}",
                 )
             )
         found.sort(key=lambda candidate: candidate.release.label)
         return found
 
-    def apply(self, candidate: Candidate) -> None:
+    def write_versions(
+        self, project_id: str, release_id: str, payload: Mapping[str, Any]
+    ) -> None:
+        """PATCH /version/{id}：game_versions 是全量替换。"""
         request_json(
             "PATCH",
-            f"{API_BASE}/version/{candidate.release.id}",
+            f"{API_BASE}/version/{release_id}",
             headers=self._headers(),
-            payload=dict(candidate.payload),
+            payload=dict(payload),
         )
+
+    def read_versions(
+        self, project_id: str, release_id: str, hint_ids: Iterable[int] = ()
+    ) -> frozenset[str] | None:
+        data = request_json(
+            "GET",
+            f"{API_BASE}/version/{release_id}",
+            headers=self._headers(),
+        )
+        if not data:
+            return None
+        return frozenset(data.get("game_versions") or [])
+
+    def reconstruct_restore(self, event: Mapping[str, Any]) -> Mapping[str, Any]:
+        return {"game_versions": list(event.get("current") or ())}
 
     def known_versions(self) -> frozenset[str] | None:
         """拉取全站游戏版本标签；Modrinth 会拒绝标签表里不存在的版本。"""
@@ -165,13 +186,7 @@ class ModrinthPlatform(PlatformAdapter):
         静默丢掉用户原有的其它版本，而“目标存在”依然成立。``planned`` 已经包含
         ``current``，因此 ``planned ⊆ 读回`` 同时覆盖了“目标补上了”和“旧标签没丢”。
         """
-        data = request_json(
-            "GET",
-            f"{API_BASE}/version/{candidate.release.id}",
-            headers=self._headers(),
-        )
-        game_versions = set((data or {}).get("game_versions") or [])
-        return set(candidate.planned) <= game_versions
+        return super().verify(candidate)
 
     def ensure_write(self, interactive: bool) -> None:
         if self.token:

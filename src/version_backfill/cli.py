@@ -6,7 +6,7 @@ import argparse
 import json
 import os
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from ._version import __version__
 from .audit import AuditLog, default_log_path
@@ -14,6 +14,7 @@ from .http import ApiError
 from .i18n import SUPPORTED_LANGUAGES, join, set_language, t
 from .models import Candidate, Query
 from .platforms import PlatformAdapter, PlatformError, available, get_platform
+from .undo import UndoError, attempted_count, load_records, undoable_events
 
 
 def _split(value: str) -> set[str]:
@@ -79,13 +80,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--target",
         action="append",
-        required=True,
         metavar="VERSION",
         help=t("cli.arg.target"),
     )
     parser.add_argument(
         "--sources",
-        required=True,
         help=t("cli.arg.sources"),
     )
     parser.add_argument(
@@ -106,6 +105,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=t("cli.arg.log_file"),
     )
     parser.add_argument(
+        "--undo",
+        metavar="LOG",
+        help=t("cli.arg.undo"),
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=t("cli.arg.force"),
+    )
+    parser.add_argument(
         "--lang",
         choices=["auto", *SUPPORTED_LANGUAGES],
         default="auto",
@@ -117,6 +126,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     # 命令行上的 --lang 优先于预扫描结果（正常情况下两者一致）。
     set_language(args.lang)
+    if args.undo:
+        # --undo 走的是日志还原，不需要也不该混入版本筛选条件。
+        if args.target or args.sources:
+            parser.error(t("error.undo_exclusive"))
+    elif args.target is None or args.sources is None:
+        parser.error(t("error.missing_target_sources"))
     return args
 
 
@@ -244,6 +259,7 @@ def _log_plan(plans, audit: AuditLog) -> None:
                 current=list(candidate.release.current),
                 planned=list(candidate.planned),
                 payload=dict(candidate.payload),
+                revert=dict(candidate.revert),
                 note=candidate.note,
                 url=candidate.url,
             )
@@ -388,7 +404,302 @@ def _apply(plans, targets: tuple[str, ...], audit: AuditLog) -> int:
     return 0 if all(bad == 0 for _, _, bad in stats) else 1
 
 
+@dataclass(frozen=True)
+class _UndoPlan:
+    """一条待还原的日志记录，加上已经解析好的还原载荷。"""
+
+    adapter: PlatformAdapter
+    event: dict
+    restore: dict
+    expected: tuple[str, ...]
+    hints: tuple[int, ...]
+
+
+def _release_label(event) -> str:
+    project = event.get("project") or ""
+    release = event.get("release") or event.get("release_id") or ""
+    return f"{project} / {release}" if project else str(release)
+
+
+def _hint_ids(*payloads) -> tuple[int, ...]:
+    """收集 payload 里的版本 ID（供按 ID 过滤的平台省请求）。"""
+    ids: set[int] = set()
+    for payload in payloads:
+        for item in (payload or {}).get("gameVersions") or ():
+            if isinstance(item, int):
+                ids.add(item)
+    return tuple(sorted(ids))
+
+
+def _display_undo(plans: list[_UndoPlan], path: str) -> None:
+    print(t("undo.summary", total=len(plans), path=os.path.abspath(path)))
+    groups: dict[str, list[_UndoPlan]] = {}
+    for plan in plans:
+        groups.setdefault(plan.adapter.title, []).append(plan)
+    index = 0
+    for title, items in groups.items():
+        print(
+            t(
+                "display.platform",
+                title=title,
+                projects=len({item.event.get("project_id") for item in items}),
+                pending=len(items),
+            )
+        )
+        for plan in items:
+            index += 1
+            event = plan.event
+            print(
+                t(
+                    "undo.line",
+                    index=index,
+                    project=event.get("project") or "",
+                    release=event.get("release") or event.get("release_id") or "",
+                    current=join(event.get("planned") or ()) or "-",
+                    target=join(plan.expected) or "-",
+                )
+            )
+
+
+def _preview_undo(plans: list[_UndoPlan]) -> None:
+    print(t("undo.preview"))
+    for plan in plans:
+        payload = json.dumps(dict(plan.restore), ensure_ascii=False)
+        release = plan.event.get("release_id") or ""
+        print(f"  [{plan.adapter.title}] {release}  {payload}")
+
+
+def _apply_undo(plans: list[_UndoPlan], audit: AuditLog) -> int:
+    order: list[PlatformAdapter] = []
+    for plan in plans:
+        if not any(plan.adapter is adapter for adapter in order):
+            order.append(plan.adapter)
+
+    stats: list[tuple[str, int, int]] = []
+    for adapter in order:
+        success = 0
+        failed = 0
+        for plan in [item for item in plans if item.adapter is adapter]:
+            event = plan.event
+            project_id = str(event.get("project_id") or "")
+            release_id = str(event.get("release_id") or "")
+            print(t("undo.applying", title=adapter.title, release=_release_label(event)))
+            audit.event(
+                "undo_start",
+                platform=adapter.key,
+                project_id=project_id,
+                release_id=release_id,
+                payload=dict(plan.restore),
+            )
+            try:
+                adapter.write_versions(project_id, release_id, plan.restore)
+            except (PlatformError, ApiError) as exc:
+                failed += 1
+                print(t("apply.failed", error=exc))
+                audit.event(
+                    "undo_result",
+                    platform=adapter.key,
+                    project_id=project_id,
+                    release_id=release_id,
+                    result="error",
+                    error=str(exc),
+                )
+                continue
+            try:
+                verified = adapter.restored(
+                    project_id, release_id, plan.expected, plan.hints
+                )
+            except Exception as exc:  # 读回失败不应掩盖写入结果
+                print(t("apply.verify_error", error=exc))
+                verified = None
+            if verified:
+                success += 1
+                print(t("undo.success", tags=join(plan.expected)))
+                audit.event(
+                    "undo_result",
+                    platform=adapter.key,
+                    project_id=project_id,
+                    release_id=release_id,
+                    result="success",
+                    verified=True,
+                    restored=list(plan.expected),
+                )
+            elif verified is False:
+                failed += 1
+                print(t("apply.verify_pending"))
+                audit.event(
+                    "undo_result",
+                    platform=adapter.key,
+                    project_id=project_id,
+                    release_id=release_id,
+                    result="verification_failed",
+                    verified=False,
+                    restored=list(plan.expected),
+                )
+            else:
+                success += 1
+                audit.event(
+                    "undo_result",
+                    platform=adapter.key,
+                    project_id=project_id,
+                    release_id=release_id,
+                    result="submitted",
+                    verified=None,
+                    restored=list(plan.expected),
+                )
+        stats.append((adapter.title, success, failed))
+        audit.event(
+            "platform_stats", platform=adapter.key, success=success, failed=failed
+        )
+
+    print(
+        t(
+            "undo.done",
+            stats=join(
+                [
+                    t("apply.stats", title=title, ok=ok, failed=bad)
+                    for title, ok, bad in stats
+                ],
+                "stat",
+            ),
+        )
+    )
+    return 0 if all(bad == 0 for _, _, bad in stats) else 1
+
+
+def _undo(args: argparse.Namespace, audit: AuditLog) -> int:
+    try:
+        records = load_records(args.undo)
+    except UndoError as exc:
+        print(
+            t("undo.error.cannot_read", path=args.undo, error=exc),
+            file=sys.stderr,
+        )
+        audit.event("undo_error", error=str(exc))
+        return 2
+
+    events = undoable_events(records)
+    audit.event(
+        "session_start",
+        mode="undo",
+        platforms=_selection(args),
+        source=os.path.abspath(args.undo),
+        attempted=attempted_count(records),
+        undoable=len(events),
+        dry_run=args.dry_run,
+        force=args.force,
+    )
+    if not events:
+        print(t("undo.nothing"))
+        audit.event("result", candidates=0, mode="undo")
+        return 0
+
+    adapters = {adapter.key: adapter for adapter in _build_adapters(args, audit)}
+    if not adapters:
+        print(t("error.no_platform"), file=sys.stderr)
+        return 1
+
+    # --platform all 时不按平台过滤，这样日志里出现本版本不认识的平台也能提示出来。
+    selection = None if args.platform == "all" else {args.platform}
+
+    def skip(reason: str, platform: str, event, **fields) -> None:
+        print(
+            t(
+                reason,
+                platform=platform,
+                release=_release_label(event),
+                **fields,
+            ),
+            file=sys.stderr,
+        )
+
+    plans: list[_UndoPlan] = []
+    for event in events:
+        platform = str(event.get("platform") or "")
+        if selection is not None and platform not in selection:
+            continue
+        adapter = adapters.get(platform)
+        if adapter is None:
+            skip("undo.skip_platform", platform, event)
+            continue
+        try:
+            restore = dict(adapter.restore_payload(event))
+        except (PlatformError, ApiError) as exc:
+            skip("undo.skip_payload", platform, event, error=exc)
+            continue
+
+        expected = tuple(event.get("current") or ())
+        planned = tuple(event.get("planned") or ())
+        hints = _hint_ids(event.get("payload"), restore)
+        if not args.force:
+            # 安全网：只有“写入之后没有任何变化”的 release 才自动还原。少了一个
+            # 标签说明有人手动改过，多了一个说明后来加过别的版本；两种情况下直接
+            # 还原都会盖掉别人的改动，所以默认跳过，--force 才动手。
+            try:
+                labels = adapter.read_versions(
+                    str(event.get("project_id") or ""),
+                    str(event.get("release_id") or ""),
+                    hints,
+                )
+            except (PlatformError, ApiError) as exc:
+                skip("undo.skip_payload", platform, event, error=exc)
+                continue
+            if labels is None or labels != frozenset(planned):
+                skip("undo.skip_changed", platform, event)
+                continue
+        plans.append(_UndoPlan(adapter, event, restore, expected, hints))
+
+    if not plans:
+        print(t("undo.nothing_selected"))
+        audit.event("result", candidates=0, mode="undo")
+        return 0
+
+    _display_undo(plans, args.undo)
+    if args.dry_run:
+        _preview_undo(plans)
+        audit.event("preview", candidates=len(plans), mode="undo")
+        return 0
+
+    per_platform: dict[str, int] = {}
+    for plan in plans:
+        per_platform[plan.adapter.title] = per_platform.get(plan.adapter.title, 0) + 1
+    counts = join([f"{title} {count}" for title, count in per_platform.items()], "phrase")
+    print(t("undo.notice", counts=counts))
+    if not args.yes:
+        try:
+            answer = input(t("undo.question", total=len(plans)))
+        except (EOFError, KeyboardInterrupt):
+            print("\n" + t("confirm.cancelled"))
+            audit.event("cancelled", mode="undo")
+            return 0
+        if answer.strip().lower() not in ("y", "yes"):
+            print(t("confirm.cancelled"))
+            audit.event("cancelled", mode="undo")
+            return 0
+
+    active: list[_UndoPlan] = []
+    for plan in plans:
+        try:
+            plan.adapter.ensure_write(interactive=not args.yes)
+        except PlatformError as exc:
+            audit.event("write_skip", platform=plan.adapter.key, error=str(exc))
+            print(
+                t("write.skipped", title=plan.adapter.title, error=exc),
+                file=sys.stderr,
+            )
+            continue
+        active.append(plan)
+
+    if not active:
+        print(t("error.no_writable_platform"), file=sys.stderr)
+        return 1
+    return _apply_undo(active, audit)
+
+
 def _run(args: argparse.Namespace, audit: AuditLog) -> int:
+    if args.undo:
+        return _undo(args, audit)
+
     targets = _parse_targets(args.target)
     if not targets:
         print(t("error.empty_target"), file=sys.stderr)
