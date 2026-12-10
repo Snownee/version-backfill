@@ -9,14 +9,8 @@ from unittest import mock
 
 from version_backfill import i18n
 from version_backfill._version import __version__
-from version_backfill.cli import _parse_targets, _prescan_language, _selection, _split, parse_args
+from version_backfill.cli import _parse_targets, _prescan_language, _selection, parse_args
 from version_backfill.platforms import available
-
-
-class SplitTests(unittest.TestCase):
-    def test_split_trims_and_drops_empty(self) -> None:
-        self.assertEqual(_split("a, b ,, c"), {"a", "b", "c"})
-        self.assertEqual(_split("  "), set())
 
 
 class ParseTargetsTests(unittest.TestCase):

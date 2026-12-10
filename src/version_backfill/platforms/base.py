@@ -3,9 +3,13 @@
 新增平台时实现本模块的 PlatformAdapter 子类，并用 platforms.registry.register
 注册即可；共享的命令行、展示、确认、汇总逻辑不需要改动。
 
-适配器只需要实现两个写入原语——``write_versions`` 与 ``read_versions``——以及三个
-流程方法（``prepare`` / ``projects`` / ``candidates``）。apply、读回校验和 --undo
-都是在原语之上搭出来的，所以“写入”和“还原”永远走同一段代码。
+适配器自己负责三件事，共享层不再替它猜：
+
+* 声明并校验自己的命令行参数（``add_arguments`` / ``validate_args``）；
+* 从参数里读出自己的筛选条件（版本状态、身份、environment……），``Query`` 只带
+  跨平台通用的目标/源版本；
+* 提供两个写入原语 ``write_versions`` / ``read_versions``，apply、读回校验和
+  ``--undo`` 都搭在它们之上。
 """
 
 from __future__ import annotations
@@ -16,10 +20,15 @@ from typing import Any, Iterable, Mapping
 
 from ..i18n import t
 from ..models import Candidate, Project, Query
+from ..util import parse_types
 
 
 class PlatformError(Exception):
     """平台无法继续（缺少凭据、接口变更、权限不足等）。"""
+
+
+class UsageError(Exception):
+    """命令行参数不合法；消息已经本地化，共享层只负责打印并以退出码 2 结束。"""
 
 
 class PlatformAdapter(ABC):
@@ -34,12 +43,18 @@ class PlatformAdapter(ABC):
     def __init__(self, args) -> None:
         self.args = args
         self.account = ""
+        #: 本项目要处理的类型；None 表示不过滤。
+        self.types = parse_types(getattr(args, "types", None))
         # 本次任务中该平台实际要处理的版本；默认取命令行传入的全部目标。
         self.targets: list[str] = list(getattr(args, "targets", ()) or ())
 
     @classmethod
     def add_arguments(cls, parser) -> None:
         """在共享 CLI 中注册平台专属参数（可选）。"""
+
+    @classmethod
+    def validate_args(cls, args) -> None:
+        """校验平台专属参数；不合法时抛 UsageError（可选）。"""
 
     @abstractmethod
     def prepare(self) -> str:
@@ -71,6 +86,10 @@ class PlatformAdapter(ABC):
         ``hint_ids`` 只是给能按版本 ID 过滤的平台一个抓取提示（省请求），
         不影响返回值语义。
         """
+
+    @abstractmethod
+    def request_summary(self, candidate: Candidate) -> str:
+        """dry-run 预览里这一条会发出的请求（例如 ``PATCH /version/{id}``）。"""
 
     def apply(self, candidate: Candidate) -> None:
         """执行修改。"""
@@ -156,7 +175,3 @@ class PlatformAdapter(ABC):
     def known_versions(self) -> frozenset[str] | None:
         """平台上当前可写的版本标签；None 表示无法预校验，交给写入阶段判断。"""
         return None
-
-    def describe_environment(self, candidate: Candidate) -> str:
-        """返回平台特有的补充说明（例如 CurseForge 的 environment）。"""
-        return ""

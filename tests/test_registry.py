@@ -27,6 +27,9 @@ class _DummyAdapter(PlatformAdapter):
     def verify(self, candidate) -> bool:
         return True
 
+    def request_summary(self, candidate) -> str:
+        return "PUT /fake"
+
 
 class RegistryTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -64,6 +67,9 @@ class RegistryTests(unittest.TestCase):
 
             def verify(self, candidate) -> bool:
                 return True
+
+            def request_summary(self, candidate) -> str:
+                return "PUT /fake"
 
         with self.assertRaises(ValueError):
             registry.register(_NoKey)

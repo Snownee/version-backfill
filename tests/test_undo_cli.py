@@ -14,38 +14,11 @@ import tempfile
 import unittest
 from unittest import mock
 
+from tests.fakes import MemoryAdapter
+
 from version_backfill import i18n
 from version_backfill.cli import main
 from version_backfill.platforms import registry
-from version_backfill.platforms.base import PlatformAdapter
-
-
-class MemoryAdapter(PlatformAdapter):
-    """把“线上状态”放在类属性里，方便断言。"""
-
-    key = "memory"
-    title = "Memory"
-
-    server: dict[tuple[str, str], list[str]] = {}
-    writes: list[tuple[str, str, dict]] = []
-
-    def prepare(self) -> str:
-        return "memory-account"
-
-    def projects(self) -> list:
-        return []
-
-    def candidates(self, project, query) -> list:
-        return []
-
-    def write_versions(self, project_id: str, release_id: str, payload) -> None:
-        payload = dict(payload)
-        type(self).writes.append((project_id, release_id, payload))
-        type(self).server[(project_id, release_id)] = list(payload["game_versions"])
-
-    def read_versions(self, project_id: str, release_id: str, hint_ids=()) -> frozenset[str] | None:
-        labels = type(self).server.get((project_id, release_id))
-        return None if labels is None else frozenset(labels)
 
 
 class UndoCommandTests(unittest.TestCase):
@@ -53,8 +26,8 @@ class UndoCommandTests(unittest.TestCase):
         self._snapshot = dict(registry._REGISTRY)
         registry.register(MemoryAdapter)
         self.addCleanup(self._restore)
+        MemoryAdapter.reset()
         MemoryAdapter.server = {("p1", "r1"): ["1.21.3", "1.21.4"]}
-        MemoryAdapter.writes = []
         i18n.set_language("en")
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)

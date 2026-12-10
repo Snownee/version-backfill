@@ -10,18 +10,11 @@ from typing import Any, Iterable, Mapping
 from ..http import ApiError, request_json
 from ..i18n import t
 from ..models import Candidate, Project, Query, Release
-from .base import PlatformAdapter, PlatformError
+from ..util import dedupe, split_values
+from .base import PlatformAdapter, PlatformError, UsageError
 from .registry import register
 
 API_BASE = os.environ.get("MODRINTH_API_BASE", "https://api.modrinth.com/v2").rstrip("/")
-
-
-def _merge(current: list[str], extra: list[str]) -> list[str]:
-    result: list[str] = []
-    for value in current + extra:
-        if value not in result:
-            result.append(value)
-    return result
 
 
 @register
@@ -31,21 +24,26 @@ class ModrinthPlatform(PlatformAdapter):
 
     def __init__(self, args) -> None:
         super().__init__(args)
-        self.token = (args.modrinth_token or os.environ.get("MODRINTH_TOKEN") or "").strip() or None
+        self.token = (os.environ.get("MODRINTH_TOKEN") or "").strip() or None
         self.user_ref = (args.modrinth_user or "").strip() or None
+        self.statuses = frozenset(split_values(args.modrinth_statuses))
         self.me: dict | None = None
         self._catalog: frozenset[str] | None = None
 
     @classmethod
     def add_arguments(cls, parser) -> None:
         group = parser.add_argument_group("Modrinth")
-        group.add_argument("--modrinth-token", help=t("modrinth.arg.token"))
         group.add_argument("--modrinth-user", help=t("modrinth.arg.user"))
         group.add_argument(
             "--modrinth-statuses",
             default="listed",
             help=t("modrinth.arg.statuses"),
         )
+
+    @classmethod
+    def validate_args(cls, args) -> None:
+        if not split_values(args.modrinth_statuses):
+            raise UsageError(t("error.empty_modrinth_statuses"))
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": self.token} if self.token else {}
@@ -76,10 +74,9 @@ class ModrinthPlatform(PlatformAdapter):
             )
             or []
         )
-        types = self.args.types_set
         result: list[Project] = []
         for project in data:
-            if types is not None and project.get("project_type") not in types:
+            if self.types is not None and project.get("project_type") not in self.types:
                 continue
             kind = project.get("project_type") or "mod"
             slug = project.get("slug") or str(project["id"])
@@ -91,7 +88,6 @@ class ModrinthPlatform(PlatformAdapter):
                     title=project.get("title") or slug,
                     url=f"https://modrinth.com/{kind}/{slug}",
                     kind=kind,
-                    status=project.get("status") or "",
                 )
             )
         result.sort(key=lambda item: item.title.lower())
@@ -108,7 +104,7 @@ class ModrinthPlatform(PlatformAdapter):
         )
         found: list[Candidate] = []
         for version in versions:
-            if version.get("status") not in query.modrinth_statuses:
+            if version.get("status") not in self.statuses:
                 continue
             current = list(version.get("game_versions") or [])
             if not (set(current) & query.sources):
@@ -116,7 +112,7 @@ class ModrinthPlatform(PlatformAdapter):
             missing = [target for target in query.targets if target not in current]
             if not missing:
                 continue
-            planned = _merge(current, missing)
+            planned = dedupe(current + missing)
             number = version.get("version_number") or version["id"]
             found.append(
                 Candidate(
@@ -162,6 +158,9 @@ class ModrinthPlatform(PlatformAdapter):
             return None
         return frozenset(data.get("game_versions") or [])
 
+    def request_summary(self, candidate: Candidate) -> str:
+        return f"PATCH /version/{candidate.release.id}"
+
     def reconstruct_restore(self, event: Mapping[str, Any]) -> Mapping[str, Any]:
         return {"game_versions": list(event.get("current") or ())}
 
@@ -178,15 +177,6 @@ class ModrinthPlatform(PlatformAdapter):
                 str(item["version"]) for item in data if item.get("version")
             )
         return self._catalog
-
-    def verify(self, candidate: Candidate) -> bool:
-        """读回校验：``game_versions`` 是全量替换语义，所以要求计划值全部出现。
-
-        只检查“目标版本在不在”是不够的：一旦服务器返回的旧标签列表不完整，写入会
-        静默丢掉用户原有的其它版本，而“目标存在”依然成立。``planned`` 已经包含
-        ``current``，因此 ``planned ⊆ 读回`` 同时覆盖了“目标补上了”和“旧标签没丢”。
-        """
-        return super().verify(candidate)
 
     def ensure_write(self, interactive: bool) -> None:
         if self.token:

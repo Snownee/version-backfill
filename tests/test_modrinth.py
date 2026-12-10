@@ -10,7 +10,7 @@ from tests.helpers import make_args, make_query
 
 from version_backfill.http import ApiError
 from version_backfill.models import Candidate, Project, Release
-from version_backfill.platforms.base import PlatformError
+from version_backfill.platforms.base import PlatformError, UsageError
 from version_backfill.platforms.modrinth import ModrinthPlatform
 
 PROJECT = Project(
@@ -36,7 +36,20 @@ VERSIONS = [
 
 
 def _adapter(**overrides) -> ModrinthPlatform:
-    return ModrinthPlatform(make_args(**overrides))
+    # 令牌只从环境变量读；测试里显式给一份，避免受开发机上的真实令牌影响。
+    with mock.patch.dict(
+        os.environ, {"MODRINTH_TOKEN": "test-modrinth-token"}, clear=False
+    ):
+        return ModrinthPlatform(make_args(**overrides))
+
+
+class ValidateArgsTests(unittest.TestCase):
+    def test_statuses_cannot_be_empty(self) -> None:
+        with self.assertRaises(UsageError):
+            ModrinthPlatform.validate_args(make_args(modrinth_statuses=" , "))
+
+    def test_default_is_accepted(self) -> None:
+        ModrinthPlatform.validate_args(make_args())
 
 
 class PrepareTests(unittest.TestCase):
@@ -51,7 +64,7 @@ class PrepareTests(unittest.TestCase):
     def test_requires_token_or_user(self) -> None:
         # 不提供令牌、也不指定账号时必须明确报错，而不是静默跑空。
         with mock.patch.dict(os.environ, {"MODRINTH_TOKEN": ""}, clear=False):
-            adapter = _adapter(modrinth_token="", modrinth_user="")
+            adapter = ModrinthPlatform(make_args(modrinth_user=""))
             with self.assertRaises(PlatformError):
                 adapter.prepare()
 

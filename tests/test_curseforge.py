@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import unittest
 from unittest import mock
 
@@ -12,7 +13,7 @@ from tests.helpers import make_args, make_query
 
 from version_backfill.http import ApiError
 from version_backfill.models import Candidate, Project, Release
-from version_backfill.platforms.base import PlatformError
+from version_backfill.platforms.base import PlatformError, UsageError
 from version_backfill.platforms.curseforge import (
     ENVIRONMENT_TYPE_ID,
     CurseForgePlatform,
@@ -45,7 +46,11 @@ ROW = {
 
 
 def _adapter(**overrides) -> CurseForgePlatform:
-    adapter = CurseForgePlatform(make_args(**overrides))
+    # 令牌只从环境变量读；测试里显式给一份，避免受开发机上的真实令牌影响。
+    with mock.patch.dict(
+        os.environ, {"CURSE_TOKEN": "test-curseforge-token"}, clear=False
+    ):
+        adapter = CurseForgePlatform(make_args(**overrides))
     adapter.by_id = {item["id"]: item for item in VERSIONS}
     for item in VERSIONS:
         adapter.by_name.setdefault(item["name"], []).append(item)
@@ -55,10 +60,23 @@ def _adapter(**overrides) -> CurseForgePlatform:
     return adapter
 
 
+class ValidateArgsTests(unittest.TestCase):
+    def test_statuses_must_be_numeric(self) -> None:
+        with self.assertRaises(UsageError):
+            CurseForgePlatform.validate_args(make_args(curseforge_statuses="approved"))
+
+    def test_statuses_cannot_be_empty(self) -> None:
+        with self.assertRaises(UsageError):
+            CurseForgePlatform.validate_args(make_args(curseforge_statuses=" , "))
+
+    def test_default_is_accepted(self) -> None:
+        CurseForgePlatform.validate_args(make_args())
+
+
 class PrepareTests(unittest.TestCase):
     def test_missing_token_is_reported(self) -> None:
-        with mock.patch.dict("os.environ", {"CURSE_TOKEN": ""}, clear=False):
-            adapter = CurseForgePlatform(make_args(curseforge_token=""))
+        with mock.patch.dict(os.environ, {"CURSE_TOKEN": ""}, clear=False):
+            adapter = CurseForgePlatform(make_args())
             with self.assertRaises(PlatformError):
                 adapter.prepare()
 
@@ -70,6 +88,24 @@ class PrepareTests(unittest.TestCase):
         ):
             with self.assertRaises(PlatformError):
                 adapter.prepare()
+
+    def test_account_description_is_a_token_fingerprint(self) -> None:
+        adapter = _adapter()
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json",
+            side_effect=[[], []],
+        ):
+            label = adapter.prepare()
+        self.assertIn(adapter.token_fingerprint(), label)
+        # 指纹必须是单向的：不能从里面反推出令牌本身。
+        self.assertNotIn(adapter.token, label)
+        self.assertEqual(len(adapter.token_fingerprint()), 8)
+
+    def test_fingerprints_differ_per_token(self) -> None:
+        first = _adapter()
+        with mock.patch.dict(os.environ, {"CURSE_TOKEN": "another-token"}, clear=False):
+            second = CurseForgePlatform(make_args())
+        self.assertNotEqual(first.token_fingerprint(), second.token_fingerprint())
 
 
 class CandidatesTests(unittest.TestCase):
@@ -131,28 +167,29 @@ class EnvironmentPolicyTests(unittest.TestCase):
     def test_preserve_keeps_existing(self) -> None:
         adapter = _adapter(curseforge_environment="preserve")
         entries = [{"ID": 300, "Label": "Client", "gameVersionTypeID": ENVIRONMENT_TYPE_ID}]
-        ids, names = adapter._environment_ids(PROJECT, entries, make_query(curseforge_environment="preserve"))
+        ids, names = adapter._environment_ids(PROJECT, entries)
         self.assertEqual(ids, [300])
         self.assertEqual(names, ["Client"])
 
     def test_auto_keeps_existing(self) -> None:
         adapter = _adapter()
         entries = [{"ID": 301, "Label": "Server", "gameVersionTypeID": ENVIRONMENT_TYPE_ID}]
-        ids, names = adapter._environment_ids(PROJECT, entries, make_query())
+        ids, names = adapter._environment_ids(PROJECT, entries)
         self.assertEqual(ids, [301])
         self.assertEqual(names, ["Server"])
 
     def test_auto_infers_when_missing(self) -> None:
         adapter = _adapter()
-        ids, names = adapter._environment_ids(PROJECT, [], make_query())
+        ids, names = adapter._environment_ids(PROJECT, [])
         self.assertEqual(ids, [300, 301])
         self.assertEqual(names, ["Client", "Server"])
 
     def test_explicit_client_and_both(self) -> None:
-        adapter = _adapter()
-        self.assertEqual(adapter._environment_ids(PROJECT, [], make_query(curseforge_environment="client"))[0], [300])
         self.assertEqual(
-            adapter._environment_ids(PROJECT, [], make_query(curseforge_environment="both"))[0],
+            _adapter(curseforge_environment="client")._environment_ids(PROJECT, [])[0], [300]
+        )
+        self.assertEqual(
+            _adapter(curseforge_environment="both")._environment_ids(PROJECT, [])[0],
             [300, 301],
         )
 
@@ -256,7 +293,6 @@ def _candidate(**overrides) -> Candidate:
             label="demo-1.0.jar",
             status="Approved",
             current=("1.21.3",),
-            extra={"environment": ["Client", "Server"]},
         ),
         planned=("1.21.3", "1.21.4", "Client", "Server"),
         payload={"fileID": 5001, "gameVersions": [100, 200, 300, 301]},

@@ -13,12 +13,15 @@ from .audit import AuditLog, default_log_path
 from .http import ApiError
 from .i18n import SUPPORTED_LANGUAGES, join, set_language, t
 from .models import Candidate, Query
-from .platforms import PlatformAdapter, PlatformError, available, get_platform
+from .platforms import (
+    PlatformAdapter,
+    PlatformError,
+    UsageError,
+    available,
+    get_platform,
+)
 from .undo import UndoError, attempted_count, load_records, undoable_events
-
-
-def _split(value: str) -> set[str]:
-    return {item.strip() for item in value.split(",") if item.strip()}
+from .util import split_values
 
 
 def _parse_targets(values: list[str] | None) -> list[str]:
@@ -95,6 +98,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help=t("cli.arg.dry_run"))
     parser.add_argument("--yes", action="store_true", help=t("cli.arg.yes"))
     parser.add_argument(
+        "--limit",
+        type=int,
+        metavar="N",
+        help=t("cli.arg.limit"),
+    )
+    parser.add_argument(
         "--log",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -132,6 +141,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error(t("error.undo_exclusive"))
     elif args.target is None or args.sources is None:
         parser.error(t("error.missing_target_sources"))
+    if args.limit is not None and args.limit < 1:
+        parser.error(t("error.invalid_limit"))
     return args
 
 
@@ -147,15 +158,18 @@ def _build_adapters(args: argparse.Namespace, audit: AuditLog) -> list[PlatformA
         adapter = get_platform(key)(args)
         try:
             label = adapter.prepare()
-        except (PlatformError, ApiError) as exc:
-            audit.event("platform_skip", platform=adapter.key, error=str(exc))
+        except Exception as exc:
+            audit.event("platform_skip", platform=adapter.key, error=_describe_error(exc))
             if args.platform == key:
                 print(
-                    t("platform.init_failed", title=adapter.title, error=exc),
+                    t("platform.init_failed", title=adapter.title, error=_describe_error(exc)),
                     file=sys.stderr,
                 )
                 return []
-            print(t("platform.skip", title=adapter.title, error=exc), file=sys.stderr)
+            print(
+                t("platform.skip", title=adapter.title, error=_describe_error(exc)),
+                file=sys.stderr,
+            )
             continue
         adapter.account = label
         audit.event("platform_ready", platform=adapter.key, account=label)
@@ -198,8 +212,8 @@ def _resolve_targets(
 
 def _collect(entries, query: Query, audit: AuditLog):
     plans = []
-    for adapter, available in entries:
-        scoped = replace(query, targets=tuple(available))
+    for adapter, known in entries:
+        scoped = replace(query, targets=tuple(known))
         try:
             projects = adapter.projects()
         except (PlatformError, ApiError) as exc:
@@ -308,15 +322,41 @@ def _preview(plans) -> None:
     for adapter, _, candidates in plans:
         for candidate in candidates:
             payload = json.dumps(dict(candidate.payload), ensure_ascii=False)
-            target = (
-                f"PATCH /version/{candidate.release.id}"
-                if adapter.key == "modrinth"
-                else f"POST project {candidate.project.id} update-file"
+            print(
+                f"  [{adapter.title}] {adapter.request_summary(candidate)}  {payload}"
             )
-            print(f"  [{adapter.title}] {target}  {payload}")
 
 
-def _apply(plans, targets: tuple[str, ...], audit: AuditLog) -> int:
+def _describe_error(exc: BaseException) -> str:
+    """把异常变成一条用户能读的短消息；意外类型带上类型名。"""
+    if isinstance(exc, (PlatformError, ApiError)):
+        return str(exc)
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _truncate(plans, limit: int):
+    """只保留前 ``limit`` 条改动；返回 (新 plans, 被丢弃的数量)。
+
+    逐条推进顺序处理时，截断必须发生在写日志之前，否则 --undo 会看到没执行的条目。
+    """
+    if limit <= 0:
+        return plans, 0
+    kept = []
+    remaining = limit
+    dropped = 0
+    for adapter, project_count, candidates in plans:
+        if remaining <= 0:
+            dropped += len(candidates)
+            kept.append((adapter, project_count, []))
+            continue
+        head = candidates[:remaining]
+        dropped += len(candidates) - len(head)
+        remaining -= len(head)
+        kept.append((adapter, project_count, head))
+    return kept, dropped
+
+
+def _apply(plans, audit: AuditLog) -> int:
     stats: list[tuple[str, int, int]] = []
     for adapter, _, candidates in plans:
         success = 0
@@ -332,22 +372,24 @@ def _apply(plans, targets: tuple[str, ...], audit: AuditLog) -> int:
             )
             try:
                 adapter.apply(candidate)
-            except (PlatformError, ApiError) as exc:
+            except Exception as exc:
+                # 单个 release 的意外错误（例如上游返回的结构变了）不应中断整批；
+                # 记下来、继续处理下一条，最后统一汇报。
                 failed += 1
-                print(t("apply.failed", error=exc))
+                print(t("apply.failed", error=_describe_error(exc)))
                 audit.event(
                     "apply_result",
                     platform=adapter.key,
                     project_id=candidate.project.id,
                     release_id=candidate.release.id,
                     result="error",
-                    error=str(exc),
+                    error=_describe_error(exc),
                 )
                 continue
             try:
                 verified = adapter.verify(candidate)
             except Exception as exc:  # 读回失败不应掩盖写入结果
-                print(t("apply.verify_error", error=exc))
+                print(t("apply.verify_error", error=_describe_error(exc)))
                 verified = None
             if verified:
                 success += 1
@@ -493,16 +535,16 @@ def _apply_undo(plans: list[_UndoPlan], audit: AuditLog) -> int:
             )
             try:
                 adapter.write_versions(project_id, release_id, plan.restore)
-            except (PlatformError, ApiError) as exc:
+            except Exception as exc:
                 failed += 1
-                print(t("apply.failed", error=exc))
+                print(t("apply.failed", error=_describe_error(exc)))
                 audit.event(
                     "undo_result",
                     platform=adapter.key,
                     project_id=project_id,
                     release_id=release_id,
                     result="error",
-                    error=str(exc),
+                    error=_describe_error(exc),
                 )
                 continue
             try:
@@ -510,7 +552,7 @@ def _apply_undo(plans: list[_UndoPlan], audit: AuditLog) -> int:
                     project_id, release_id, plan.expected, plan.hints
                 )
             except Exception as exc:  # 读回失败不应掩盖写入结果
-                print(t("apply.verify_error", error=exc))
+                print(t("apply.verify_error", error=_describe_error(exc)))
                 verified = None
             if verified:
                 success += 1
@@ -624,8 +666,8 @@ def _undo(args: argparse.Namespace, audit: AuditLog) -> int:
             continue
         try:
             restore = dict(adapter.restore_payload(event))
-        except (PlatformError, ApiError) as exc:
-            skip("undo.skip_payload", platform, event, error=exc)
+        except Exception as exc:
+            skip("undo.skip_payload", platform, event, error=_describe_error(exc))
             continue
 
         expected = tuple(event.get("current") or ())
@@ -641,8 +683,8 @@ def _undo(args: argparse.Namespace, audit: AuditLog) -> int:
                     str(event.get("release_id") or ""),
                     hints,
                 )
-            except (PlatformError, ApiError) as exc:
-                skip("undo.skip_payload", platform, event, error=exc)
+            except Exception as exc:
+                skip("undo.skip_payload", platform, event, error=_describe_error(exc))
                 continue
             if labels is None or labels != frozenset(planned):
                 skip("undo.skip_changed", platform, event)
@@ -653,6 +695,12 @@ def _undo(args: argparse.Namespace, audit: AuditLog) -> int:
         print(t("undo.nothing_selected"))
         audit.event("result", candidates=0, mode="undo")
         return 0
+
+    if args.limit and len(plans) > args.limit:
+        dropped = len(plans) - args.limit
+        plans = plans[: args.limit]
+        print(t("plan.truncated", kept=args.limit, dropped=dropped), file=sys.stderr)
+        audit.event("truncated", limit=args.limit, dropped=dropped, mode="undo")
 
     _display_undo(plans, args.undo)
     if args.dry_run:
@@ -697,6 +745,14 @@ def _undo(args: argparse.Namespace, audit: AuditLog) -> int:
 
 
 def _run(args: argparse.Namespace, audit: AuditLog) -> int:
+    # 平台专属参数的校验由各适配器负责，共享层不需要认识它们。
+    for key in _selection(args):
+        try:
+            get_platform(key).validate_args(args)
+        except UsageError as exc:
+            print(exc, file=sys.stderr)
+            return 2
+
     if args.undo:
         return _undo(args, audit)
 
@@ -704,44 +760,13 @@ def _run(args: argparse.Namespace, audit: AuditLog) -> int:
     if not targets:
         print(t("error.empty_target"), file=sys.stderr)
         return 2
-    sources = frozenset(_split(args.sources))
+    sources = frozenset(split_values(args.sources))
     if not sources:
         print(t("error.empty_sources"), file=sys.stderr)
         return 2
-    if args.types.strip().lower() == "all":
-        types = None
-    else:
-        types = frozenset(_split(args.types))
-    modrinth_statuses = frozenset(_split(args.modrinth_statuses))
-    if not modrinth_statuses:
-        print(t("error.empty_modrinth_statuses"), file=sys.stderr)
-        return 2
-    try:
-        curseforge_statuses = frozenset(int(item) for item in _split(args.curseforge_statuses))
-    except ValueError:
-        print(t("error.invalid_curseforge_statuses"), file=sys.stderr)
-        return 2
-    if not curseforge_statuses:
-        print(t("error.empty_curseforge_statuses"), file=sys.stderr)
-        return 2
-    roles = frozenset(_split(args.curseforge_role))
-    if "all" in roles:
-        roles = frozenset()
 
     args.targets = tuple(targets)
-    args.types_set = types
-    args.curseforge_status_set = curseforge_statuses
-    args.curseforge_role_set = roles
-
-    query = Query(
-        targets=args.targets,
-        sources=sources,
-        types=types,
-        modrinth_statuses=modrinth_statuses,
-        curseforge_statuses=curseforge_statuses,
-        curseforge_roles=roles,
-        curseforge_environment=args.curseforge_environment,
-    )
+    query = Query(targets=args.targets, sources=sources)
 
     audit.event(
         "session_start",
@@ -749,8 +774,8 @@ def _run(args: argparse.Namespace, audit: AuditLog) -> int:
         platforms=_selection(args),
         targets=list(args.targets),
         sources=sorted(sources),
-        types=sorted(types) if types else "all",
-        environment=args.curseforge_environment,
+        types=args.types,
+        limit=args.limit,
     )
 
     adapters = _build_adapters(args, audit)
@@ -765,19 +790,19 @@ def _run(args: argparse.Namespace, audit: AuditLog) -> int:
 
     resolved = []
     for adapter in adapters:
-        available, missing = _resolve_targets(adapter, args.targets, audit)
-        adapter.targets = list(available)
-        resolved.append((adapter, available, missing))
+        known, missing = _resolve_targets(adapter, args.targets, audit)
+        adapter.targets = list(known)
+        resolved.append((adapter, known, missing))
 
     audit.event(
         "targets_resolved",
         platforms={
-            adapter.key: {"available": list(available), "missing": list(missing)}
-            for adapter, available, missing in resolved
+            adapter.key: {"available": list(known), "missing": list(missing)}
+            for adapter, known, missing in resolved
         },
     )
 
-    if not any(available for _, available, _ in resolved):
+    if not any(known for _, known, _ in resolved):
         print(
             t("error.target_missing_everywhere", versions=join(args.targets)),
             file=sys.stderr,
@@ -786,14 +811,22 @@ def _run(args: argparse.Namespace, audit: AuditLog) -> int:
         return 1
 
     plans = _collect(
-        [(adapter, available) for adapter, available, _ in resolved], query, audit
+        [(adapter, known) for adapter, known, _ in resolved], query, audit
     )
+    if args.limit:
+        plans, dropped = _truncate(plans, args.limit)
+        if dropped:
+            print(
+                t("plan.truncated", kept=args.limit, dropped=dropped),
+                file=sys.stderr,
+            )
+            audit.event("truncated", limit=args.limit, dropped=dropped)
     _log_plan(plans, audit)
 
     effective = tuple(
         target
         for target in args.targets
-        if any(target in available for _, available, _ in resolved)
+        if any(target in known for _, known, _ in resolved)
     )
     total = _display(plans, effective)
     if total == 0:
@@ -844,7 +877,7 @@ def _run(args: argparse.Namespace, audit: AuditLog) -> int:
         print(t("error.no_writable_platform"), file=sys.stderr)
         return 1
 
-    return _apply(active, args.targets, audit)
+    return _apply(active, audit)
 
 
 def main(argv: list[str] | None = None) -> int:

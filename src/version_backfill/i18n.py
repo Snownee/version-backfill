@@ -58,11 +58,11 @@ _MESSAGES: dict[str, dict[str, str]] = {
     "cli.epilog": {
         "en": (
             "Modrinth needs MODRINTH_TOKEN; CurseForge needs CURSE_TOKEN (author token). "
-            "Both can be passed on the command line to override the environment variables."
+            "Tokens are read from the environment only, never from the command line."
         ),
         "zh": (
             "Modrinth 需要 MODRINTH_TOKEN；CurseForge 需要 CURSE_TOKEN（作者令牌）。"
-            "两者都可以用命令行参数覆盖环境变量。"
+            "令牌只从环境变量读取，不接受命令行参数。"
         ),
     },
     "cli.arg.platform": {
@@ -106,6 +106,11 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "Skip the interactive confirmation (a token must already be configured)",
         "zh": "跳过交互确认（需要事先提供令牌）",
     },
+    "cli.arg.limit": {
+        "en": "Only process the first N releases (default: no limit); useful for a "
+        "cautious first run",
+        "zh": "只处理前 N 个版本/文件（默认不限）；适合第一次小步试",
+    },
     "cli.arg.log": {
         "en": "Write a JSONL operation log (enabled by default)",
         "zh": "写入 JSONL 操作日志（默认开启）",
@@ -121,10 +126,6 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "（默认 auto；环境变量 VERSION_BACKFILL_LANG）",
     },
     # 平台参数
-    "modrinth.arg.token": {
-        "en": "Modrinth PAT; defaults to MODRINTH_TOKEN",
-        "zh": "Modrinth PAT；默认读 MODRINTH_TOKEN",
-    },
     "modrinth.arg.user": {
         "en": "Username or ID; defaults to the token account (needs USER_READ)",
         "zh": "用户名或 ID；省略时用令牌账号（需要 USER_READ）",
@@ -132,10 +133,6 @@ _MESSAGES: dict[str, dict[str, str]] = {
     "modrinth.arg.statuses": {
         "en": "Version statuses to modify, comma separated (default: listed)",
         "zh": "要修改的版本状态，逗号分隔（默认 listed）",
-    },
-    "curseforge.arg.token": {
-        "en": "CurseForge author token; defaults to CURSE_TOKEN",
-        "zh": "CurseForge 作者令牌；默认读 CURSE_TOKEN",
     },
     "curseforge.arg.role": {
         "en": "Only handle projects with these roles, comma separated: "
@@ -313,6 +310,15 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "--undo cannot be combined with --target/--sources.",
         "zh": "--undo 不能与 --target/--sources 一起使用。",
     },
+    "error.invalid_limit": {
+        "en": "--limit must be a positive integer.",
+        "zh": "--limit 必须是正整数。",
+    },
+    "plan.truncated": {
+        "en": "\nNote: --limit kept the first {kept} release(s); {dropped} were left "
+        "untouched in this run.",
+        "zh": "\n注意：--limit 只处理了前 {kept} 个版本/文件，本次另有 {dropped} 个保持原样。",
+    },
     "error.empty_sources": {
         "en": "Error: --sources cannot be empty.",
         "zh": "错误：--sources 不能为空。",
@@ -423,8 +429,8 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "zh": "作者后台接口不可用：{error}",
     },
     "curseforge.account": {
-        "en": "author token (author API + update-file)",
-        "zh": "作者令牌（后台接口 + update-file）",
+        "en": "author token (fingerprint {fingerprint})",
+        "zh": "作者令牌（指纹 {fingerprint}）",
     },
     "curseforge.error.version_missing": {
         "en": "CurseForge's version list has no {version}",

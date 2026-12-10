@@ -60,16 +60,19 @@ version-backfill --target 1.21.4 --sources 1.21.3 --dry-run
 # 2. Apply after an interactive confirmation
 version-backfill --target 1.21.4 --sources 1.21.3
 
-# 3. Only one platform
+# 3. Cautious first run: only the first few releases
+version-backfill --target 1.21.4 --sources 1.21.3 --limit 2 --dry-run
+
+# 4. Only one platform
 version-backfill --platform modrinth --target 1.21.4 --sources 1.21.3
 
-# 4. Add several versions at once (comma separated or repeated flag)
+# 5. Add several versions at once (comma separated or repeated flag)
 version-backfill --target 1.21.4,1.21.5 --sources 1.21.3 --dry-run
 
-# 5. Non-interactive (a token must already be configured)
+# 6. Non-interactive (a token must already be configured)
 version-backfill --target 1.21.4 --sources 1.21.3 --yes
 
-# 6. Changed your mind? Restore what an earlier run wrote (see "Undoing a run")
+# 7. Changed your mind? Restore what an earlier run wrote (see "Undoing a run")
 version-backfill --undo logs/version_backfill/20261211-041714-68548.jsonl --dry-run
 ```
 
@@ -84,6 +87,7 @@ no platform is left. The default project type is `mod`; use `--types all` for ev
 | `--platform all\|modrinth\|curseforge` | Platform to process (default `all`) |
 | `--target` | **Required unless `--undo`.** Version to add; repeatable or comma separated |
 | `--sources` | **Required unless `--undo`.** Versions treated as already supported, comma separated |
+| `--limit N` | Only process the first N releases (default: no limit) |
 | `--undo LOG` | Restore the tags recorded in `LOG` instead of backfilling |
 | `--force` | With `--undo`: restore even if the release changed since the original write |
 | `--types` | Project type (default `mod`); `all` means every type |
@@ -92,8 +96,8 @@ no platform is left. The default project type is `mod`; use `--types all` for ev
 | `--log` / `--no-log` | Whether to write the operation log (on by default) |
 | `--log-file` | Log path; defaults to `logs/version_backfill/<time>-<pid>.jsonl` |
 | `--lang auto\|en\|zh` | Message language (default `auto`: system locale, English fallback) |
-| `--modrinth-token` / `--modrinth-user` / `--modrinth-statuses` | Modrinth only |
-| `--curseforge-token` / `--curseforge-role` / `--curseforge-statuses` | CurseForge only |
+| `--modrinth-user` / `--modrinth-statuses` | Modrinth only |
+| `--curseforge-role` / `--curseforge-statuses` | CurseForge only |
 | `--curseforge-environment auto\|preserve\|client\|server\|both` | CurseForge environment policy |
 
 ## Credentials
@@ -106,9 +110,11 @@ no platform is left. The default project type is `mod`; use `--types all` for ev
 If the Modrinth token lacks `USER_READ`, pass `--modrinth-user <username>` so the tool
 knows whose projects to scan.
 
-**Prefer the environment variables over `--*-token`.** A token passed as an argument is
-visible in shell history and in the process list. The tool never logs a token, and
-`--yes` never prompts for one interactively.
+Tokens are read from the environment **only** — there is deliberately no `--token` flag,
+because a token on the command line ends up in shell history, in the process list, and in
+CI logs. The tool never logs a token either; CurseForge's account line records a short
+irreversible fingerprint instead (so you can tell which token a run used), and `--yes`
+never prompts for one interactively.
 
 ## Exit codes
 
@@ -197,6 +203,7 @@ src/version_backfill/
   http.py                JSON / multipart requests, rate-limit retries
   i18n.py                Message catalog (English/Simplified Chinese) and language detection
   models.py              Project / Release / Candidate / Query
+  util.py                Small shared parsers (comma lists, project types, dedupe)
   undo.py                Reading an operation log back into restore entries
   _version.py            Single source of the version number
   platforms/
@@ -212,18 +219,18 @@ An adapter implements:
 
 - `write_versions(project_id, release_id, payload)`: send one tag write
 - `read_versions(project_id, release_id, hint_ids)`: read the current tags back
+- `request_summary(candidate)`: one-line description of that write, for `--dry-run`
 - `prepare()`: validate credentials and return an account description
 - `projects()`: list the projects of the account
 - `candidates(project, query)`: find the releases that need tags
-- optionally `known_versions()` (pre-check which tags the platform knows) and
-  `add_arguments(parser)` (platform-specific flags)
+- optionally `add_arguments(parser)` / `validate_args(args)` for its own flags, and
+  `known_versions()` to pre-check which tags the platform knows
 
-`apply`, verification and `--undo` are built on top of the two primitives, so a platform
-that can write and read back gets rollback for free.
-
-Current limitation, stated honestly: the shared CLI still validates the CurseForge and
-Modrinth flags itself, so adding a *new* platform today means touching `cli.py` as well.
-Untangling that is a known piece of work, not a documented extension point yet.
+Shared code knows nothing about platform-specific flags: each adapter declares them,
+validates them (raising `UsageError`, which the CLI turns into exit code 2) and reads them
+from the parsed arguments itself. `Query` only carries what every platform understands —
+the target and source versions. `apply`, verification and `--undo` are built on the two
+write/read primitives, so a platform that can write and read back gets rollback for free.
 
 ## Caveats
 

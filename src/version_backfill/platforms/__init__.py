@@ -8,11 +8,18 @@
 
 from __future__ import annotations
 
-from .base import PlatformAdapter, PlatformError
+from .base import PlatformAdapter, PlatformError, UsageError
 from .registry import available, get_platform, register
 
 # 导入即注册
 from . import modrinth as _modrinth  # noqa: E402,F401
 from . import curseforge as _curseforge  # noqa: E402,F401
 
-__all__ = ["PlatformAdapter", "PlatformError", "available", "get_platform", "register"]
+__all__ = [
+    "PlatformAdapter",
+    "PlatformError",
+    "UsageError",
+    "available",
+    "get_platform",
+    "register",
+]

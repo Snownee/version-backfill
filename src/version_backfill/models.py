@@ -16,8 +16,6 @@ class Project:
     title: str
     url: str
     kind: str
-    status: str = ""
-    role: str = ""
 
 
 @dataclass(frozen=True)
@@ -30,8 +28,6 @@ class Release:
     label: str
     status: str
     current: tuple[str, ...]
-    url: str = ""
-    extra: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -50,12 +46,11 @@ class Candidate:
 
 @dataclass(frozen=True)
 class Query:
-    """本次任务的筛选条件。"""
+    """本次任务在平台之间通用的筛选条件。
+
+    平台专属的筛选（版本状态、项目身份、environment……）由各适配器从命令行参数里
+    自己读，共享层不需要知道它们。
+    """
 
     targets: tuple[str, ...]
     sources: frozenset[str]
-    types: frozenset[str] | None
-    modrinth_statuses: frozenset[str]
-    curseforge_statuses: frozenset[int]
-    curseforge_roles: frozenset[str]
-    curseforge_environment: str

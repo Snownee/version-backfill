@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -15,7 +16,8 @@ from typing import Any, Iterable, Mapping
 from ..http import ApiError, post_multipart, request_json
 from ..i18n import t
 from ..models import Candidate, Project, Query, Release
-from .base import PlatformAdapter, PlatformError
+from ..util import dedupe, split_values
+from .base import PlatformAdapter, PlatformError, UsageError
 from .registry import register
 
 AUTHORS_BASE = os.environ.get("CF_AUTHORS_BASE", "https://authors.curseforge.com").rstrip("/")
@@ -48,14 +50,6 @@ def _authors_url(path: str, params: dict) -> str:
     return f"{AUTHORS_BASE}{path}?{query}"
 
 
-def _dedupe(values):
-    result = []
-    for value in values:
-        if value not in result:
-            result.append(value)
-    return result
-
-
 @register
 class CurseForgePlatform(PlatformAdapter):
     key = "curseforge"
@@ -67,7 +61,13 @@ class CurseForgePlatform(PlatformAdapter):
 
     def __init__(self, args) -> None:
         super().__init__(args)
-        self.token = (args.curseforge_token or os.environ.get("CURSE_TOKEN") or "").strip() or None
+        self.token = (os.environ.get("CURSE_TOKEN") or "").strip() or None
+        self.statuses = tuple(
+            sorted(int(item) for item in split_values(args.curseforge_statuses))
+        )
+        roles = split_values(args.curseforge_role)
+        self.roles = frozenset() if "all" in roles else frozenset(roles)
+        self.environment = args.curseforge_environment
         self.by_id: dict[int, dict] = {}
         self.by_name: dict[str, list[dict]] = {}
         self._env_cache: dict[str, list[str]] = {}
@@ -75,7 +75,6 @@ class CurseForgePlatform(PlatformAdapter):
     @classmethod
     def add_arguments(cls, parser) -> None:
         group = parser.add_argument_group("CurseForge")
-        group.add_argument("--curseforge-token", help=t("curseforge.arg.token"))
         group.add_argument(
             "--curseforge-role",
             default="owner",
@@ -92,6 +91,16 @@ class CurseForgePlatform(PlatformAdapter):
             default="auto",
             help=t("curseforge.arg.environment"),
         )
+
+    @classmethod
+    def validate_args(cls, args) -> None:
+        raw = split_values(args.curseforge_statuses)
+        if not raw:
+            raise UsageError(t("error.empty_curseforge_statuses"))
+        try:
+            {int(item) for item in raw}
+        except ValueError:
+            raise UsageError(t("error.invalid_curseforge_statuses")) from None
 
     def _headers(self) -> dict[str, str]:
         return {"X-Api-Token": self.token} if self.token else {}
@@ -117,12 +126,18 @@ class CurseForgePlatform(PlatformAdapter):
         self.by_id = {int(item["id"]): item for item in versions}
         for item in versions:
             self.by_name.setdefault(item["name"], []).append(item)
-        return t("curseforge.account")
+        # 后台接口没有“我是谁”的端点，用令牌指纹让审计日志能区分不同账号。
+        return t("curseforge.account", fingerprint=self.token_fingerprint())
+
+    def token_fingerprint(self) -> str:
+        """令牌的短指纹：不可逆，只用于在日志里区分“同一把令牌”。"""
+        return hashlib.sha256((self.token or "").encode("utf-8")).hexdigest()[:8]
 
     def projects(self) -> list[Project]:
-        types = self.args.types_set
-        class_slugs = None if types is None else {CLASS_SLUGS.get(t, t) for t in types}
-        roles = self.args.curseforge_role_set
+        class_slugs = (
+            None if self.types is None else {CLASS_SLUGS.get(item, item) for item in self.types}
+        )
+        roles = self.roles
 
         result: list[Project] = []
         start = 0
@@ -150,8 +165,6 @@ class CurseForgePlatform(PlatformAdapter):
                         title=item.get("name") or item.get("projectTitle") or slug,
                         url=f"https://www.curseforge.com/minecraft/{class_slug}/{slug}",
                         kind=class_slug,
-                        status=STATUS_NAMES.get(item.get("status"), str(item.get("status"))),
-                        role=item.get("role") or "",
                     )
                 )
             if len(page) < _FILE_PAGE_SIZE:
@@ -187,10 +200,10 @@ class CurseForgePlatform(PlatformAdapter):
             target_ids: list[int] = []
             for target in missing_targets:
                 target_ids.append(self._pick_target_id(target, entries, query.sources))
-            environment_ids, environment_names = self._environment_ids(project, entries, query)
+            environment_ids, environment_names = self._environment_ids(project, entries)
 
-            planned_ids = _dedupe(current_ids + target_ids + environment_ids)
-            planned_names = _dedupe(
+            planned_ids = dedupe(current_ids + target_ids + environment_ids)
+            planned_names = dedupe(
                 labels
                 + [self.by_id[target_id]["name"] for target_id in target_ids]
                 + [self.by_id[environment_id]["name"] for environment_id in environment_ids]
@@ -208,7 +221,6 @@ class CurseForgePlatform(PlatformAdapter):
                         label=str(row.get("displayName") or row["id"]),
                         status=STATUS_NAMES.get(row.get("status"), str(row.get("status"))),
                         current=tuple(labels),
-                        extra={"environment": environment_names},
                     ),
                     planned=tuple(planned_names),
                     payload={"fileID": int(row["id"]), "gameVersions": planned_ids},
@@ -222,7 +234,7 @@ class CurseForgePlatform(PlatformAdapter):
         return found
 
     def _project_files(self, project_id: int, extra_filter: dict) -> list[dict]:
-        statuses = sorted(self.args.curseforge_status_set)
+        statuses = sorted(self.statuses)
         rows: list[dict] = []
         start = 0
         while True:
@@ -261,14 +273,14 @@ class CurseForgePlatform(PlatformAdapter):
                 return int(item["id"])
         return int(candidates[0]["id"])
 
-    def _environment_ids(self, project: Project, entries: list[dict], query: Query) -> tuple[list[int], list[str]]:
+    def _environment_ids(self, project: Project, entries: list[dict]) -> tuple[list[int], list[str]]:
         existing = [
             int(entry["ID"])
             for entry in entries
             if int(entry["ID"]) in self.by_id
             and int(self.by_id[int(entry["ID"])]["gameVersionTypeID"]) == ENVIRONMENT_TYPE_ID
         ]
-        mode = query.curseforge_environment
+        mode = self.environment
         if mode == "preserve":
             names = [self.by_id[item]["name"] for item in existing]
             return existing, names
@@ -371,6 +383,9 @@ class CurseForgePlatform(PlatformAdapter):
             {int(item["id"]) for name in names for item in self.by_name.get(name, [])}
         )
 
+    def request_summary(self, candidate: Candidate) -> str:
+        return f"POST project {candidate.project.id} update-file"
+
     def reconstruct_restore(self, event: Mapping[str, Any]) -> Mapping[str, Any]:
         """旧日志没有 ``revert``：按名字反推 ID，类型优先沿用当时写入的类型。"""
         labels = list(event.get("current") or ())
@@ -402,8 +417,5 @@ class CurseForgePlatform(PlatformAdapter):
             ids.append(int(chosen["id"]))
         return {
             "fileID": int(event.get("release_id") or 0),
-            "gameVersions": _dedupe(ids),
+            "gameVersions": dedupe(ids),
         }
-
-    def describe_environment(self, candidate: Candidate) -> str:
-        return candidate.note
