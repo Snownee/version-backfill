@@ -126,8 +126,8 @@ version-backfill --modrinth-token-file C:\secrets\modrinth.txt ...
 The file is read as UTF-8 (a BOM and a trailing newline are tolerated), and an unreadable
 or empty file is a usage error (exit code 2) rather than a silently skipped platform.
 The tool never logs a token; CurseForge's account line records a short irreversible
-fingerprint instead (so you can tell which token a run used), and `--yes` never prompts
-for one interactively.
+fingerprint instead (so you can tell which token a run used). It also never *asks* for a
+token interactively: a missing token is an error, not a prompt.
 
 ## Exit codes
 

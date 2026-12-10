@@ -822,7 +822,7 @@ def _undo(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
     active: list[_UndoPlan] = []
     for plan in plans:
         try:
-            plan.adapter.ensure_write(interactive=not args.yes)
+            plan.adapter.ensure_write()
         except PlatformError as exc:
             audit.event("write_skip", platform=plan.adapter.key, error=str(exc))
             print(
@@ -975,7 +975,7 @@ def _run(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
         if not candidates:
             continue
         try:
-            adapter.ensure_write(interactive=not args.yes)
+            adapter.ensure_write()
         except PlatformError as exc:
             audit.event("write_skip", platform=adapter.key, error=str(exc))
             print(

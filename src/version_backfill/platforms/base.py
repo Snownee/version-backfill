@@ -169,8 +169,12 @@ class PlatformAdapter(ABC):
             )
         )
 
-    def ensure_write(self, interactive: bool) -> None:
-        """确认具备写入能力；缺少令牌时可交互询问。"""
+    def ensure_write(self) -> None:
+        """确认具备写入能力；缺少凭据时抛 PlatformError。
+
+        刻意不带 ``interactive`` 参数：没有哪个适配器应该在这里向用户索要凭据，
+        凭据只在启动前从环境变量或 --*-token-file 来。
+        """
 
     def known_versions(self) -> frozenset[str] | None:
         """平台上当前可写的版本标签；None 表示无法预校验，交给写入阶段判断。"""

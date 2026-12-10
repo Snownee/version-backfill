@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import getpass
 import os
 import urllib.parse
 from typing import Any, Iterable, Mapping
@@ -193,12 +192,12 @@ class ModrinthPlatform(PlatformAdapter):
             )
         return self._catalog
 
-    def ensure_write(self, interactive: bool) -> None:
-        if self.token:
-            return
-        if not interactive:
+    def ensure_write(self) -> None:
+        """写入必须具备真实令牌；这里不做交互式补问。
+
+        隐藏输入看起来无害，但它让“这条命令需要什么凭据”变成运行时才暴露的问题，
+        而且提示本身会占住 stdin（脚本、CI、管道里都是坑）。缺令牌就直接报错，让人
+        用 MODRINTH_TOKEN 或 --modrinth-token-file 给。
+        """
+        if not self.token:
             raise PlatformError(t("modrinth.error.no_write_token"))
-        token = getpass.getpass(t("modrinth.prompt.token")).strip()
-        if not token:
-            raise PlatformError(t("modrinth.error.no_token_given"))
-        self.token = token

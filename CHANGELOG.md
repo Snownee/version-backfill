@@ -11,6 +11,17 @@ it.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-11
+
+### Changed
+
+- **Breaking:** the CLI no longer prompts for a Modrinth token interactively. A write that
+  would need one now fails with an error naming `MODRINTH_TOKEN` and
+  `--modrinth-token-file` instead of quietly taking over stdin. The prompt turned "what
+  credentials does this command need" into a runtime surprise, and it blocked pipes and CI.
+  `PlatformAdapter.ensure_write()` lost its now-unused `interactive` parameter; the
+  confirmation prompt before writing is unchanged.
+
 ## [0.6.0] - 2026-12-11
 
 ### Added

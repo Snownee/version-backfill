@@ -96,6 +96,22 @@ class PrepareTests(unittest.TestCase):
                 adapter.prepare()
 
 
+class EnsureWriteTests(unittest.TestCase):
+    def test_accepts_a_configured_token(self) -> None:
+        _adapter().ensure_write()  # 不抛就算通过
+
+    def test_missing_token_is_an_error_not_a_prompt(self) -> None:
+        with mock.patch.dict(os.environ, {"MODRINTH_TOKEN": ""}, clear=False):
+            adapter = ModrinthPlatform(make_args(modrinth_user="someone"))
+        self.assertIsNone(adapter.token)
+        with mock.patch("getpass.getpass") as prompt:
+            with self.assertRaises(PlatformError) as caught:
+                adapter.ensure_write()
+        # 关键点：不再向用户索要令牌，而是直接报错让人用环境变量或 --modrinth-token-file。
+        prompt.assert_not_called()
+        self.assertIn("MODRINTH_TOKEN", str(caught.exception))
+
+
 class CandidatesTests(unittest.TestCase):
     def setUp(self) -> None:
         self.adapter = _adapter()

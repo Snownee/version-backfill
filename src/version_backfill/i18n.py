@@ -104,8 +104,8 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "zh": "只列出并打印将发送的请求",
     },
     "cli.arg.yes": {
-        "en": "Skip the interactive confirmation (a token must already be configured)",
-        "zh": "跳过交互确认（需要事先提供令牌）",
+        "en": "Skip the confirmation prompt (for scripts and CI)",
+        "zh": "跳过确认提示（脚本和 CI 用）",
     },
     "cli.arg.limit": {
         "en": "Only process the first N releases (default: no limit); useful for a "
@@ -423,16 +423,9 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "zh": "需要 MODRINTH_TOKEN，或用 --modrinth-user 指定账号",
     },
     "modrinth.error.no_write_token": {
-        "en": "Writing requires MODRINTH_TOKEN (--yes never prompts)",
-        "zh": "写入需要 MODRINTH_TOKEN（--yes 模式不会交互询问）",
-    },
-    "modrinth.prompt.token": {
-        "en": "Modrinth PAT (needs VERSION_WRITE, input is hidden): ",
-        "zh": "请输入 Modrinth PAT（需要 VERSION_WRITE，输入不回显）: ",
-    },
-    "modrinth.error.no_token_given": {
-        "en": "No Modrinth token provided",
-        "zh": "未提供 Modrinth 令牌",
+        "en": "Writing requires a Modrinth token: set MODRINTH_TOKEN or pass "
+        "--modrinth-token-file PATH",
+        "zh": "写入需要 Modrinth 令牌：设置 MODRINTH_TOKEN，或传 --modrinth-token-file PATH",
     },
     # CurseForge
     "curseforge.error.no_token": {
