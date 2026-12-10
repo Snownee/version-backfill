@@ -1,0 +1,9 @@
+# version_backfill 没有第三方运行时依赖，只使用 Python 标准库
+# （argparse / urllib / json / dataclasses / abc 等），所以这里不需要列出任何包。
+#
+# 需要 Python >= 3.9（CLI 用到 argparse.BooleanOptionalAction）。
+#
+# 安装方式见 pyproject.toml：
+#   python -m pip install -e .          # 开发用，提供 version-backfill 命令
+#   python -m pip install .            # 安装当前目录
+# 本文件保留只是为了让习惯 `pip install -r requirements.txt` 的人拿到一个能跑的空依赖集。

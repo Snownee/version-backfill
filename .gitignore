@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+build/
+dist/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# 测试与工具缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# 编辑器
+.idea/
+.vscode/
+*.swp
+
+# 运行时产物：默认日志目录，可能含账号名，绝不提交
+logs/
+
+# 系统文件
+.DS_Store
+Thumbs.db

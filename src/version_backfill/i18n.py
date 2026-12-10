@@ -1,0 +1,553 @@
+"""国际化：消息目录与语言选择。
+
+支持英文（默认）和简体中文，按本机语言自动选择。语言按以下顺序确定，
+先命中者生效：
+
+1. 命令行 ``--lang``；
+2. 环境变量 ``VERSION_BACKFILL_LANG``、``LC_ALL``、``LC_MESSAGES``、``LANG``、
+   ``LANGUAGE``（``LANGUAGE`` 可用冒号分隔多个候选；``C``/``POSIX`` 约定为
+   “不翻译”，直接按英文处理）；
+3. 本机语言（Windows 读 ``GetUserDefaultLocaleName``，其余平台读
+   ``locale.getlocale()``）；
+4. 识别不到或不受支持的语言，统一回退到英文。
+
+约定：模块导入期不要调用 ``t()``。CLI 先确定语言（``set_language``），之后
+所有面向用户的文案都用 ``t("命名空间.键", 参数=...)`` 生成；未知键原样返回，
+缺少译文时退回英文，保证 i18n 自身不会让命令失败。
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import locale
+import os
+from collections.abc import Iterable, Iterator
+from typing import Any
+
+DEFAULT_LANGUAGE = "en"
+SUPPORTED_LANGUAGES = ("en", "zh")
+
+#: 除 --lang 外还认这些环境变量；顺序即优先级。
+LANGUAGE_ENV_VARS = ("VERSION_BACKFILL_LANG", "LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE")
+
+#: Windows 的本地化语言名称（locale.getlocale() 返回 "Chinese (Simplified)_China"）。
+_WINDOWS_LANGUAGE_NAMES = {"chinese": "zh", "english": "en"}
+
+#: 拼接文本时用的分隔符类型。
+_SEPARATOR_KINDS = ("list", "phrase", "stat")
+
+_MESSAGES: dict[str, dict[str, str]] = {
+    # 分隔符：中文用顿号/全角逗号/全角分号，英文用半角符号加空格。
+    "common.separator.list": {"en": ", ", "zh": "、"},
+    "common.separator.phrase": {"en": ", ", "zh": "，"},
+    "common.separator.stat": {"en": "; ", "zh": "；"},
+    # 命令说明
+    "cli.description": {
+        "en": (
+            "Bulk-add Minecraft game version tags across platforms (Modrinth and "
+            "CurseForge are built in; more can be added through adapters). All "
+            "platforms are processed by default, and platforms without credentials "
+            "are skipped automatically."
+        ),
+        "zh": (
+            "跨平台批量补充 Minecraft 游戏版本标签（内置 Modrinth、CurseForge，"
+            "可通过适配器扩展）。默认处理所有平台，找不到凭据的平台会自动跳过。"
+        ),
+    },
+    "cli.epilog": {
+        "en": (
+            "Modrinth needs MODRINTH_TOKEN; CurseForge needs CURSE_TOKEN (author token). "
+            "Both can be passed on the command line to override the environment variables."
+        ),
+        "zh": (
+            "Modrinth 需要 MODRINTH_TOKEN；CurseForge 需要 CURSE_TOKEN（作者令牌）。"
+            "两者都可以用命令行参数覆盖环境变量。"
+        ),
+    },
+    "cli.arg.platform": {
+        "en": "Platform to process (default: all)",
+        "zh": "要处理的平台（默认 all）",
+    },
+    "cli.arg.version": {
+        "en": "Show the version and exit",
+        "zh": "显示版本号并退出",
+    },
+    "cli.arg.target": {
+        "en": "Game version to add (required); repeat the option or separate values "
+        "with commas",
+        "zh": "要补上的游戏版本（必填）；可重复或用逗号分隔",
+    },
+    "cli.arg.sources": {
+        "en": "Source version treated as already supported (required), comma separated; "
+        "only releases already tagged with one of these are touched",
+        "zh": "视为“已支持”的源版本（必填），逗号分隔；只处理已经带有这些版本的发布",
+    },
+    "cli.arg.types": {
+        "en": "Project type: mod / modpack / resourcepack / shader, comma separated; "
+        "all means every type (default: mod)",
+        "zh": "项目类型：mod / modpack / resourcepack / shader，逗号分隔；all 表示全部（默认 mod）",
+    },
+    "cli.arg.dry_run": {
+        "en": "Only list the requests that would be sent",
+        "zh": "只列出并打印将发送的请求",
+    },
+    "cli.arg.yes": {
+        "en": "Skip the interactive confirmation (a token must already be configured)",
+        "zh": "跳过交互确认（需要事先提供令牌）",
+    },
+    "cli.arg.log": {
+        "en": "Write a JSONL operation log (enabled by default)",
+        "zh": "写入 JSONL 操作日志（默认开启）",
+    },
+    "cli.arg.log_file": {
+        "en": "Log file to use; defaults to logs/version_backfill/<time>-<pid>.jsonl",
+        "zh": "指定日志文件；默认 logs/version_backfill/<时间>-<pid>.jsonl",
+    },
+    "cli.arg.lang": {
+        "en": "Message language: auto follows the system locale, an unsupported "
+        "language falls back to English (default: auto; env VERSION_BACKFILL_LANG)",
+        "zh": "消息语言：auto 按本机语言选择，不支持的语言回退到英文"
+        "（默认 auto；环境变量 VERSION_BACKFILL_LANG）",
+    },
+    # 平台参数
+    "modrinth.arg.token": {
+        "en": "Modrinth PAT; defaults to MODRINTH_TOKEN",
+        "zh": "Modrinth PAT；默认读 MODRINTH_TOKEN",
+    },
+    "modrinth.arg.user": {
+        "en": "Username or ID; defaults to the token account (needs USER_READ)",
+        "zh": "用户名或 ID；省略时用令牌账号（需要 USER_READ）",
+    },
+    "modrinth.arg.statuses": {
+        "en": "Version statuses to modify, comma separated (default: listed)",
+        "zh": "要修改的版本状态，逗号分隔（默认 listed）",
+    },
+    "curseforge.arg.token": {
+        "en": "CurseForge author token; defaults to CURSE_TOKEN",
+        "zh": "CurseForge 作者令牌；默认读 CURSE_TOKEN",
+    },
+    "curseforge.arg.role": {
+        "en": "Only handle projects with these roles, comma separated: "
+        "owner / member / all (default: owner)",
+        "zh": "只处理这些身份的项目，逗号分隔：owner / member / all（默认 owner）",
+    },
+    "curseforge.arg.statuses": {
+        "en": "File status IDs to modify, comma separated (default: 4=Approved)",
+        "zh": "要修改的文件状态 ID，逗号分隔（默认 4=Approved）",
+    },
+    "curseforge.arg.environment": {
+        "en": "Environment policy: auto infers it from the Modrinth project "
+        "(default); preserve keeps only the existing values",
+        "zh": "Environment 处理方式：auto 按 Modrinth 项目设置推断（默认）；preserve 只保留现有",
+    },
+    # 运行期提示
+    "platform.init_failed": {
+        "en": "[{title}] cannot initialize: {error}",
+        "zh": "[{title}] 无法初始化：{error}",
+    },
+    "platform.skip": {
+        "en": "[{title}] skipped: {error}",
+        "zh": "[{title}] 跳过：{error}",
+    },
+    "platform.account": {
+        "en": "[{title}] account: {account}",
+        "zh": "[{title}] 账号：{account}",
+    },
+    "platform.versions_unavailable": {
+        "en": "[{title}] cannot verify the version list ({error}); continuing as given.",
+        "zh": "[{title}] 无法校验版本列表（{error}），按原样继续。",
+    },
+    "platform.versions_missing": {
+        "en": "[{title}] versions unknown to the platform: {versions}; reported only, "
+        "they will be skipped.",
+        "zh": "[{title}] 平台没有版本：{versions}；仅提示，这些版本会被跳过。",
+    },
+    "platform.projects_failed": {
+        "en": "[{title}] failed to read projects: {error}",
+        "zh": "[{title}] 读取项目失败：{error}",
+    },
+    "platform.projects_scanning": {
+        "en": "[{title}] {projects} project(s) found, filtering…",
+        "zh": "[{title}] 共 {projects} 个项目，开始筛选…",
+    },
+    "project.skipped": {
+        "en": "[{title}] {project} skipped: {error}",
+        "zh": "[{title}] {project} 跳过：{error}",
+    },
+    # 列表展示
+    "display.nothing": {
+        "en": "\nNothing needs changing.",
+        "zh": "\n没有找到需要处理的内容。",
+    },
+    "display.summary": {
+        "en": "\n{total} version(s)/file(s) still need {versions}:",
+        "zh": "\n共 {total} 个版本/文件需要补充 {versions}：",
+    },
+    "display.platform": {
+        "en": "\n[{title}] {projects} project(s), {pending} pending",
+        "zh": "\n[{title}] {projects} 个项目，{pending} 个待处理",
+    },
+    "display.candidate": {
+        "en": "     - {release}  [{status}]  current: {current}  →  {planned}{note}",
+        "zh": "     - {release}  [{status}]  当前：{current}  →  {planned}{note}",
+    },
+    "display.note": {
+        "en": " ({note})",
+        "zh": " （{note}）",
+    },
+    "display.preview": {
+        "en": "\n[dry-run] nothing was sent; these requests would be made:",
+        "zh": "\n[dry-run] 未发送任何修改。实际执行时将发送：",
+    },
+    # 写入与校验
+    "apply.failed": {
+        "en": "   failed: {error}",
+        "zh": "   失败：{error}",
+    },
+    "apply.verify_error": {
+        "en": "   submitted, but the verification request failed: {error}",
+        "zh": "   已提交，但校验请求出错：{error}",
+    },
+    "apply.success": {
+        "en": "   succeeded: {planned}",
+        "zh": "   成功：{planned}",
+    },
+    "apply.verify_pending": {
+        "en": "   submitted, but the target version is not visible on read-back "
+        "(the index may lag; check again later)",
+        "zh": "   已提交，但读回未看到目标版本（可能索引延迟，请稍后复查）",
+    },
+    "apply.done": {
+        "en": "\nDone: {stats}",
+        "zh": "\n完成：{stats}",
+    },
+    "apply.stats": {
+        "en": "{title}: {ok} succeeded / {failed} failed",
+        "zh": "{title} 成功 {ok} / 失败 {failed}",
+    },
+    # 参数错误
+    "error.empty_target": {
+        "en": "Error: --target cannot be empty.",
+        "zh": "错误：--target 不能为空。",
+    },
+    "error.empty_sources": {
+        "en": "Error: --sources cannot be empty.",
+        "zh": "错误：--sources 不能为空。",
+    },
+    "error.empty_modrinth_statuses": {
+        "en": "Error: --modrinth-statuses cannot be empty.",
+        "zh": "错误：--modrinth-statuses 不能为空。",
+    },
+    "error.invalid_curseforge_statuses": {
+        "en": "Error: --curseforge-statuses must be numeric IDs, comma separated.",
+        "zh": "错误：--curseforge-statuses 必须是数字 ID，逗号分隔。",
+    },
+    "error.empty_curseforge_statuses": {
+        "en": "Error: --curseforge-statuses cannot be empty.",
+        "zh": "错误：--curseforge-statuses 不能为空。",
+    },
+    "error.no_platform": {
+        "en": "Error: no platform available.",
+        "zh": "错误：没有可用的平台。",
+    },
+    "error.target_missing_everywhere": {
+        "en": "Error: no platform has any of the target versions ({versions}); "
+        "there is nothing to write.",
+        "zh": "错误：所有平台都没有目标版本（{versions}），没有可写入的内容。",
+    },
+    "error.no_writable_platform": {
+        "en": "No platform left to write to.",
+        "zh": "没有可执行的平台。",
+    },
+    # 确认与取消
+    "confirm.notice": {
+        "en": "\nOnly version tags change: nothing is re-uploaded and no files are "
+        "touched ({counts}).",
+        "zh": "\n只会修改版本标签，不会重新上传或改动文件（{counts}）。",
+    },
+    "confirm.question": {
+        "en": "Add {versions} support to the versions above? [y/N] ",
+        "zh": "是否同意为上述版本补上 {versions} 支持？[y/N] ",
+    },
+    "confirm.cancelled": {
+        "en": "Cancelled; nothing was changed.",
+        "zh": "已取消，未做任何修改。",
+    },
+    "write.skipped": {
+        "en": "[{title}] write skipped: {error}",
+        "zh": "[{title}] 跳过写入：{error}",
+    },
+    # 日志与网络
+    "log.path": {
+        "en": "[log] {path}",
+        "zh": "[日志] {path}",
+    },
+    "audit.open_failed": {
+        "en": "Warning: cannot write the operation log {path}: {error}",
+        "zh": "警告：无法写入操作日志 {path}：{error}",
+    },
+    "audit.write_failed": {
+        "en": "Warning: writing the operation log failed, nothing further is recorded: {error}",
+        "zh": "警告：写操作日志失败，后续不再记录：{error}",
+    },
+    "http.network_error": {
+        "en": "Network error: {error}",
+        "zh": "网络错误：{error}",
+    },
+    "http.request_failed": {
+        "en": "Request failed",
+        "zh": "请求失败",
+    },
+    "http.network_error_unknown": {
+        "en": "Network error (outcome unknown; check the dashboard first): {error}",
+        "zh": "网络错误（结果未知，请先到后台确认）：{error}",
+    },
+    # Modrinth
+    "modrinth.warn_token_user": {
+        "en": "[Modrinth] Warning: the token cannot read the account info (USER_READ "
+        "may be missing); add --modrinth-user to name the account.",
+        "zh": "[Modrinth] 警告：令牌无法读取账号信息（可能缺少 USER_READ），"
+        "可加 --modrinth-user 指定账号。",
+    },
+    "modrinth.error.no_token": {
+        "en": "MODRINTH_TOKEN is required, or name the account with --modrinth-user",
+        "zh": "需要 MODRINTH_TOKEN，或用 --modrinth-user 指定账号",
+    },
+    "modrinth.error.no_write_token": {
+        "en": "Writing requires MODRINTH_TOKEN (--yes never prompts)",
+        "zh": "写入需要 MODRINTH_TOKEN（--yes 模式不会交互询问）",
+    },
+    "modrinth.prompt.token": {
+        "en": "Modrinth PAT (needs VERSION_WRITE, input is hidden): ",
+        "zh": "请输入 Modrinth PAT（需要 VERSION_WRITE，输入不回显）: ",
+    },
+    "modrinth.error.no_token_given": {
+        "en": "No Modrinth token provided",
+        "zh": "未提供 Modrinth 令牌",
+    },
+    # CurseForge
+    "curseforge.error.no_token": {
+        "en": "CURSE_TOKEN is required (the author token used for the author API and "
+        "update-file)",
+        "zh": "需要 CURSE_TOKEN（作者令牌，用于后台接口和 update-file）",
+    },
+    "curseforge.error.token_rejected": {
+        "en": "CURSE_TOKEN was rejected (401/403); check the author token",
+        "zh": "CURSE_TOKEN 被拒绝（401/403），请检查作者令牌",
+    },
+    "curseforge.error.api_unavailable": {
+        "en": "The author API is unavailable: {error}",
+        "zh": "作者后台接口不可用：{error}",
+    },
+    "curseforge.account": {
+        "en": "author token (author API + update-file)",
+        "zh": "作者令牌（后台接口 + update-file）",
+    },
+    "curseforge.error.version_missing": {
+        "en": "CurseForge's version list has no {version}",
+        "zh": "CurseForge 版本列表里没有 {version}",
+    },
+    "curseforge.error.environment_missing": {
+        "en": "CurseForge's version list has no environment entry {name}",
+        "zh": "CurseForge 版本列表里没有 environment 条目 {name}",
+    },
+    "curseforge.error.environment_required": {
+        "en": "CurseForge requires at least one environment (Client/Server); pass "
+        "--curseforge-environment to choose",
+        "zh": "CurseForge 要求至少选择一个 environment（Client/Server）；"
+        "可用 --curseforge-environment 指定",
+    },
+}
+
+#: argparse 自带的固定文案（usage、分组标题、报错）。只放中文：查不到时原样
+#: 返回英文原文，因此 Python 版本升级引入新文案也不会出错。
+_ARGPARSE_MESSAGES: dict[str, str] = {
+    "usage: ": "用法：",
+    "%(heading)s:": "%(heading)s：",
+    " (default: %(default)s)": "（默认：%(default)s）",
+    "positional arguments": "位置参数",
+    "optional arguments": "可选参数",  # Python 3.9 的分组标题叫这个名字
+    "options": "选项",
+    "show this help message and exit": "显示帮助并退出",
+    "argument %(argument_name)s: %(message)s": "参数 %(argument_name)s：%(message)s",
+    "unrecognized arguments: %s": "无法识别的参数：%s",
+    "the following arguments are required: %s": "缺少必需的参数：%s",
+    "one of the arguments %s is required": "以下参数必须提供其一：%s",
+    "invalid choice: %(value)r (choose from %(choices)s)": "无效选择：%(value)r（可选值：%(choices)s）",
+    "invalid %(type)s value: %(value)r": "%(type)s 值无效：%(value)r",
+    "expected one argument": "需要一个参数",
+    "expected at most one argument": "最多只能有一个参数",
+    "expected at least one argument": "至少需要一个参数",
+    "not allowed with argument %s": "不能与参数 %s 同时使用",
+    "ambiguous option: %(option)s could match %(matches)s": "选项有歧义：%(option)s 可能匹配 %(matches)s",
+    "ignored explicit argument %r": "忽略了显式给出的参数 %r",
+    "expected %s argument": "需要 %s 个参数",
+    "expected %s arguments": "需要 %s 个参数",
+    "%(prog)s: error: %(message)s\n": "%(prog)s：错误：%(message)s\n",
+}
+
+_current: str = DEFAULT_LANGUAGE
+
+# argparse 通过模块级 ``_`` 取文案；这里只换函数本身，未收录的字符串原样返回。
+_ARGPARSE_GETTEXT = getattr(argparse, "_", None)
+_ARGPARSE_NGETTEXT = getattr(argparse, "ngettext", None)
+
+
+def _windows_locale_name() -> str:
+    """Windows 用户默认区域名（如 ``zh-CN``）；取不到时返回空串。"""
+    try:
+        buffer = ctypes.create_unicode_buffer(85)  # LOCALE_NAME_MAX_LENGTH
+        length = ctypes.windll.kernel32.GetUserDefaultLocaleName(buffer, len(buffer))
+    except (AttributeError, OSError):
+        return ""
+    return buffer.value if length else ""
+
+
+def _system_tags() -> Iterator[str]:
+    """本机语言候选值（Windows 区域名、locale 名称等），按可信度排序。"""
+    if os.name == "nt":
+        name = _windows_locale_name()
+        if name:
+            yield name
+    # POSIX 有 LC_MESSAGES 分类，Windows 没有；存在时优先看它。
+    message_category = getattr(locale, "LC_MESSAGES", None)
+    if message_category is not None:
+        try:
+            tag = locale.getlocale(message_category)[0]
+        except (TypeError, ValueError):
+            tag = ""
+        if tag:
+            yield tag
+    try:
+        tag = locale.getlocale()[0]
+    except (TypeError, ValueError):
+        tag = ""
+    if tag:
+        yield tag
+
+
+def _candidate_tags() -> Iterator[str]:
+    """环境变量与本机语言的全部候选值，按优先级排列。"""
+    for name in LANGUAGE_ENV_VARS:
+        raw = os.environ.get(name)
+        if not raw:
+            continue
+        for part in raw.split(":"):
+            yield part
+    yield from _system_tags()
+
+
+def normalize_language(value: str | None) -> str | None:
+    """把各种语言标识归一成受支持的语言代码，识别不了返回 None。
+
+    接受 ``zh_CN.UTF-8``、``en-US``、``LANGUAGE`` 的冒号列表中的单项，以及
+    Windows 的 ``Chinese (Simplified)_China`` 这类名称。
+    """
+    if not value:
+        return None
+    text = value.strip().split("@", 1)[0].split(".", 1)[0].lower()
+    if not text or text in ("c", "posix"):
+        return None
+    if "(" in text:  # Windows 本地化名称："Chinese (Simplified)_China"
+        text = text.split("(", 1)[0].strip()
+    primary = text.replace("-", "_").split("_", 1)[0].strip()
+    if primary in _WINDOWS_LANGUAGE_NAMES:
+        return _WINDOWS_LANGUAGE_NAMES[primary]
+    if primary in SUPPORTED_LANGUAGES:
+        return primary
+    return None
+
+
+def _is_c_locale(value: str) -> bool:
+    """``C``/``POSIX``（含 ``C.UTF-8``）表示“不翻译”，按英文处理。"""
+    text = value.strip().split("@", 1)[0].split(".", 1)[0].lower()
+    return text in ("c", "posix")
+
+
+def detect_language() -> str:
+    """按环境变量、本机语言推断语言；都识别不到时返回英文。"""
+    for tag in _candidate_tags():
+        if _is_c_locale(tag):
+            return DEFAULT_LANGUAGE
+        language = normalize_language(tag)
+        if language:
+            return language
+    return DEFAULT_LANGUAGE
+
+
+def resolve_language(value: str | None = None) -> str:
+    """把 ``--lang`` 的取值换成实际语言：``auto``/空值表示自动判断。"""
+    if value is None:
+        return detect_language()
+    text = value.strip().lower()
+    if not text or text == "auto":
+        return detect_language()
+    return normalize_language(text) or DEFAULT_LANGUAGE
+
+
+def get_language() -> str:
+    """当前使用的语言代码。"""
+    return _current
+
+
+def _argparse_ngettext(singular: str, plural: str, n: int) -> str:
+    return t(singular if n == 1 else plural)
+
+
+def _install_argparse_translations() -> None:
+    """让 argparse 的 usage、分组标题和报错跟随当前语言。
+
+    argparse 内部用 ``_ = gettext.gettext`` 取文案；换成 ``t`` 即可覆盖。
+    这是尽力而为：未收录的字符串会原样返回英文，不依赖私有 API。
+    """
+    if _ARGPARSE_GETTEXT is None:
+        return
+    if _current == DEFAULT_LANGUAGE:
+        argparse._ = _ARGPARSE_GETTEXT
+        if _ARGPARSE_NGETTEXT is not None:
+            argparse.ngettext = _ARGPARSE_NGETTEXT
+    else:
+        argparse._ = t
+        if _ARGPARSE_NGETTEXT is not None:
+            argparse.ngettext = _argparse_ngettext
+
+
+def set_language(value: str | None = None) -> str:
+    """切换语言并返回实际生效的语言代码；同时同步 argparse 的固定文案。"""
+    global _current
+    _current = resolve_language(value)
+    _install_argparse_translations()
+    return _current
+
+
+def t(key: str, /, **params: Any) -> str:
+    """取当前语言的消息文本。
+
+    ``key`` 是目录里的命名键（例如 ``cli.arg.target``）；未知键原样返回，
+    缺少译文时退回英文。带 ``params`` 时按 ``str.format`` 填空；参数不匹配
+    就返回未填充的文本，避免 i18n 自身把命令打断。
+    """
+    entry = _MESSAGES.get(key)
+    if entry is not None:
+        text = entry.get(_current) or entry.get(DEFAULT_LANGUAGE) or key
+    elif _current == DEFAULT_LANGUAGE:
+        text = key
+    else:
+        text = _ARGPARSE_MESSAGES.get(key, key)
+    if not params:
+        return text
+    try:
+        return text.format(**params)
+    except (KeyError, IndexError, ValueError):
+        return text
+
+
+def join(items: Iterable[str], kind: str = "list") -> str:
+    """按当前语言的标点拼接若干片段。
+
+    ``kind``：``list``（并列项）、``phrase``（分句）、``stat``（统计短语）。
+    """
+    if kind not in _SEPARATOR_KINDS:
+        raise ValueError(f"unknown join kind: {kind!r}")
+    return t(f"common.separator.{kind}").join(items)

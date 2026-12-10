@@ -1,0 +1,213 @@
+# version_backfill
+
+[![CI](https://github.com/Snownee/version_backfill/actions/workflows/ci.yml/badge.svg)](https://github.com/Snownee/version_backfill/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/python-3.9%2B-blue)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+`version_backfill` is a small, dependency-free Python CLI for keeping Minecraft game
+version tags in sync across mod-hosting platforms. It finds the releases that are still
+missing the target version, shows exactly what would change, applies the change after
+confirmation, and reads it back to verify — every platform is a small adapter
+(Modrinth and CurseForge are built in).
+
+It only touches **version tags** on releases that already exist: nothing is re-uploaded,
+no files are modified, and no project metadata other than the version list is sent.
+
+> ⚠️ This tool writes to live project metadata. Always run `--dry-run` first, and read the
+> [Verification](#verification) and [Caveats](#caveats) sections before using `--yes`.
+
+## Requirements
+
+- Python **3.9+**
+- No third-party packages (standard library only)
+
+## Installation
+
+```powershell
+# From a checkout, without installing (recommended for trying it out)
+python run.py --help
+
+# Install into the current environment, providing the `version-backfill` command
+python -m pip install .
+
+# Isolated install
+pipx install .
+```
+
+After installation both entry points work from any directory:
+
+```powershell
+version-backfill --help
+python -m version_backfill --help
+```
+
+For development, use an editable install so `src/` changes take effect immediately:
+
+```powershell
+python -m pip install -e .
+```
+
+## Quick start
+
+`--target` (the version to add) and `--sources` (the versions that count as "already
+supported") are mandatory: what "up to date" means is project-specific, so the tool does
+not guess.
+
+```powershell
+# 1. Preview: fingerprint every request, send nothing
+version-backfill --target 1.21.4 --sources 1.21.3 --dry-run
+
+# 2. Apply after an interactive confirmation
+version-backfill --target 1.21.4 --sources 1.21.3
+
+# 3. Only one platform
+version-backfill --platform modrinth --target 1.21.4 --sources 1.21.3
+
+# 4. Add several versions at once (comma separated or repeated flag)
+version-backfill --target 1.21.4,1.21.5 --sources 1.21.3 --dry-run
+
+# 5. Non-interactive (a token must already be configured)
+version-backfill --target 1.21.4 --sources 1.21.3 --yes
+```
+
+A platform whose credentials are missing is skipped with a warning; the run fails only if
+no platform is left. The default project type is `mod`; use `--types all` for every type.
+
+## Options
+
+| Option | Description |
+|---|---|
+| `--version` | Print the version and exit |
+| `--platform all\|modrinth\|curseforge` | Platform to process (default `all`) |
+| `--target` | **Required.** Version to add; repeatable or comma separated |
+| `--sources` | **Required.** Versions treated as already supported, comma separated |
+| `--types` | Project type (default `mod`); `all` means every type |
+| `--dry-run` | Only print the requests that would be sent |
+| `--yes` | Skip the interactive confirmation |
+| `--log` / `--no-log` | Whether to write the operation log (on by default) |
+| `--log-file` | Log path; defaults to `logs/version_backfill/<time>-<pid>.jsonl` |
+| `--lang auto\|en\|zh` | Message language (default `auto`: system locale, English fallback) |
+| `--modrinth-token` / `--modrinth-user` / `--modrinth-statuses` | Modrinth only |
+| `--curseforge-token` / `--curseforge-role` / `--curseforge-statuses` | CurseForge only |
+| `--curseforge-environment auto\|preserve\|client\|server\|both` | CurseForge environment policy |
+
+## Credentials
+
+| Platform | Environment variable | Scope needed |
+|---|---|---|
+| Modrinth | `MODRINTH_TOKEN` | `USER_READ` to list projects, `VERSION_WRITE` to patch versions |
+| CurseForge | `CURSE_TOKEN` | Author backend token (project listing + `update-file`) |
+
+If the Modrinth token lacks `USER_READ`, pass `--modrinth-user <username>` so the tool
+knows whose projects to scan.
+
+**Prefer the environment variables over `--*-token`.** A token passed as an argument is
+visible in shell history and in the process list. The tool never logs a token, and
+`--yes` never prompts for one interactively.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Everything planned was applied and verified; or nothing needed changing; or the run was cancelled (dry-run included) |
+| `1` | A runtime failure: no usable platform, no target version on any platform, or at least one write/verification failure |
+| `2` | Usage error (bad or missing arguments) |
+
+## Verification
+
+`game_versions` (Modrinth) and `gameVersions` (CurseForge) are **whole-list replacement**
+fields. A naive check — "is the target version there now?" — would happily pass a write
+that dropped the release's other version tags. So verification reads the release back and
+requires **every planned tag to be present**, where "planned" is the union of the tags that
+were already there and the tags being added. A read-back that is missing anything is
+reported as `verification_failed` and makes the run exit non-zero.
+
+If a platform's index lags, a write can succeed while the read-back still lags; the tool
+retries for a few seconds and then reports it rather than pretending it worked.
+
+## Operation log
+
+Enabled by default; every run writes one JSON Lines file:
+
+- Default path: `logs/version_backfill/<time>-<pid>.jsonl` (relative to the current directory).
+- `--log-file <path>` overrides it, `--no-log` disables it.
+- Records `session_start` (mode, platforms, target/source versions), `targets_resolved` /
+  `target_missing`, `platform_scan`, `candidate` (current tags, planned tags, payload),
+  `apply_start` / `apply_result`, and `session_end`.
+- Dry-runs are logged too: `mode` is `dry-run` and no apply events appear.
+- No token is ever logged; payloads contain only version IDs and file IDs. The account
+  name/id **is** logged, so treat the log as private data.
+- If the log cannot be opened or written, a warning goes to stderr and logging stops
+  without affecting the main flow.
+
+Example:
+
+```json
+{"time":"2026-12-11T02:35:00+08:00","event":"apply_result","platform":"curseforge","release_id":"7886513","result":"success","verified":true}
+```
+
+## Design
+
+```
+src/version_backfill/
+  __main__.py            python -m version_backfill
+  cli.py                 Shared flow: parse args, collect, display, confirm, write, summarize
+  http.py                JSON / multipart requests, rate-limit retries
+  i18n.py                Message catalog (English/Simplified Chinese) and language detection
+  models.py              Project / Release / Candidate / Query
+  _version.py            Single source of the version number
+  platforms/
+    base.py              PlatformAdapter interface
+    registry.py          Platform registry
+    modrinth.py          Modrinth adapter
+    curseforge.py        CurseForge adapter
+tests/                   unittest suite (standard library only)
+run.py                   Run from a checkout without installing
+```
+
+An adapter implements:
+
+- `prepare()`: validate credentials and return an account description
+- `projects()`: list the projects of the account
+- `candidates(project, query)`: find the releases that need tags
+- `apply(candidate)`: perform the change
+- `verify(candidate)`: read back and verify the change
+- optionally `known_versions()` (pre-check which tags the platform knows) and
+  `add_arguments(parser)` (platform-specific flags)
+
+Current limitation, stated honestly: the shared CLI still validates the CurseForge and
+Modrinth flags itself, so adding a *new* platform today means touching `cli.py` as well.
+Untangling that is a known piece of work, not a documented extension point yet.
+
+## Caveats
+
+- If a target version does not exist on a platform's version catalog, it is reported and
+  skipped (dry-run will not put it into the payload either) and does not count as a
+  failure. The command exits non-zero only when **no** platform knows any target version.
+- CurseForge's author backend API is internal and undocumented; if it changes, the adapter
+  reports a clear error instead of guessing. Treat CurseForge support as best-effort.
+- CurseForge's `gameVersions` is replace-whole-list and an environment (Client/Server) is
+  mandatory since 2026-07-15; the adapter adds them automatically (`auto` infers them from
+  the Modrinth project and falls back to both).
+- The CurseForge backend filters `gameVersions` with "any match", so the adapter asks for
+  the union of the source version IDs and then excludes non-matching releases locally.
+- Verification compares against the tag list the API returned *before* writing. If that
+  list were ever truncated by the backend, a post-write check could not detect it.
+
+## Development
+
+```powershell
+python -m pip install -e .
+python -m unittest discover -s tests -t . -v
+```
+
+The suite uses only `unittest` and `unittest.mock` — no network, no fixtures to install.
+CI runs it on Python 3.9–3.14, on Linux and Windows.
+
+Bug reports and pull requests are welcome at
+[github.com/Snownee/version_backfill](https://github.com/Snownee/version_backfill/issues).
+Please run the test suite (and keep it green) before opening a PR.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,7 @@
+# 统一换行，避免 Windows 提交把整个仓库变成 CRLF diff。
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.png binary
+*.jpg binary
+*.ico binary

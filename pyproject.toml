@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "version_backfill"
+dynamic = ["version"]
+description = "Bulk backfill Minecraft game version tags across Modrinth and CurseForge"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Snownee", email = "i@snownee.com" }]
+keywords = ["minecraft", "modrinth", "curseforge", "modding", "cli"]
+classifiers = [
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Utilities",
+]
+dependencies = []
+
+[project.scripts]
+version-backfill = "version_backfill.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Snownee/version_backfill"
+Repository = "https://github.com/Snownee/version_backfill"
+Issues = "https://github.com/Snownee/version_backfill/issues"
+Changelog = "https://github.com/Snownee/version_backfill/commits/main"
+
+[tool.setuptools.dynamic]
+version = { attr = "version_backfill._version.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
