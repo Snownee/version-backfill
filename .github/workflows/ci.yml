@@ -21,20 +21,24 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
         include:
-          # Windows 是主要使用平台（语言检测有专门的 GetUserDefaultLocaleName 分支），
-          # 至少两头各测一次。
+          # ubuntu-latest（26.04）的 setup-python 清单里已经没有 Python 3.9 了，
+          # 固定到 22.04 才能真正覆盖 requires-python >= 3.9 这条承诺。
+          - os: ubuntu-22.04
+            python-version: "3.9"
+          # Windows 是主要使用平台（语言检测有专门的 GetUserDefaultLocaleName
+          # 分支，stdio 编码行为也和 Linux 不同），两头各测一次。
           - os: windows-latest
             python-version: "3.9"
           - os: windows-latest
             python-version: "3.14"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -55,6 +59,7 @@ jobs:
       - name: Smoke test (module entry point)
         run: python -m version_backfill --version
 
+      # 覆盖 parse_args 在非 UTF-8 输出句柄上写中文帮助不崩（Windows runner 就是这种）。
       - name: Help renders in both languages
         run: |
           python -m version_backfill --lang en --help

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import unittest
+from unittest import mock
 
 from version_backfill import i18n
 from version_backfill._version import __version__
@@ -108,6 +109,46 @@ class ParseArgsTests(unittest.TestCase):
             ["--target", "1.21.4", "--sources", "1.21.3", "--platform", available()[0]]
         )
         self.assertEqual(args.platform, available()[0])
+
+
+class StdioConfigurationTests(unittest.TestCase):
+    """回归：argparse 输出之前必须已经配好 stdio。
+
+    Windows 上把输出重定向到非 UTF-8 句柄时（CI 就是这样），`--lang zh --help`
+    的中文文案会撞 UnicodeEncodeError 而不是降级为替换字符，因为帮助文本是在
+    parse_args 内部写出的。
+    """
+
+    class _StrictStream(io.StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.configured = False
+
+        def reconfigure(self, **kwargs) -> None:
+            self.configured = True
+
+        def write(self, text: str) -> int:
+            if not self.configured:
+                raise AssertionError("stdio must be configured before argparse writes")
+            return super().write(text)
+
+    def test_version_output_happens_after_stdio_setup(self) -> None:
+        stream = self._StrictStream()
+        with mock.patch("sys.stdout", stream):
+            with self.assertRaises(SystemExit) as caught:
+                parse_args(["--version"])
+        self.assertEqual(caught.exception.code, 0)
+        self.assertIn(__version__, stream.getvalue())
+
+    def test_help_output_happens_after_stdio_setup(self) -> None:
+        for language in ("en", "zh"):
+            with self.subTest(language=language):
+                stream = self._StrictStream()
+                with mock.patch("sys.stdout", stream):
+                    with self.assertRaises(SystemExit) as caught:
+                        parse_args(["--lang", language, "--help"])
+                self.assertEqual(caught.exception.code, 0)
+                self.assertIn("--target", stream.getvalue())
 
 
 class SelectionTests(unittest.TestCase):

@@ -52,6 +52,10 @@ def _prescan_language(argv: list[str]) -> str | None:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    # 必须在 argparse 输出任何东西之前配好 stdio：--help/--version/参数报错都在
+    # 解析阶段直接写出。Windows 上把输出重定向到非 UTF-8 句柄时（CI 就是这种），
+    # 中文文案会撞 UnicodeEncodeError，而不是降级成替换字符。
+    _configure_stdio()
     argv = list(sys.argv[1:] if argv is None else argv)
     # 先定语言，再构造解析器：--help、分组标题和报错文案才会是正确的语言。
     set_language(_prescan_language(argv))
@@ -533,8 +537,8 @@ def _run(args: argparse.Namespace, audit: AuditLog) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # stdio 由 parse_args 在解析前配置好（帮助与报错也在那时输出）。
     args = parse_args(argv)
-    _configure_stdio()
 
     log_path = args.log_file or default_log_path()
     audit = AuditLog(log_path, enabled=args.log)
