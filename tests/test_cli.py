@@ -49,11 +49,11 @@ class ParseArgsTests(unittest.TestCase):
     def tearDown(self) -> None:
         i18n.set_language("en")
 
-    def test_target_and_sources_are_required(self) -> None:
+    def test_target_and_source_are_required(self) -> None:
         cases = [
-            ([], ["--target", "--sources"]),
-            (["--target", "1.21.4"], ["--sources"]),
-            (["--sources", "1.21.3"], ["--target"]),
+            ([], ["--target", "--source"]),
+            (["--target", "1.21.4"], ["--source"]),
+            (["--source", "1.21.3"], ["--target"]),
         ]
         for argv, expected in cases:
             with self.subTest(argv=argv):
@@ -66,9 +66,9 @@ class ParseArgsTests(unittest.TestCase):
                     self.assertIn(name, stderr.getvalue())
 
     def test_minimal_invocation(self) -> None:
-        args = parse_args(["--target", "1.21.4", "--sources", "1.21.3"])
+        args = parse_args(["--target", "1.21.4", "--source", "1.21.3"])
         self.assertEqual(args.target, ["1.21.4"])
-        self.assertEqual(args.sources, "1.21.3")
+        self.assertEqual(args.source, "1.21.3")
         self.assertEqual(args.platform, "all")
         self.assertFalse(args.dry_run)
         self.assertTrue(args.log)
@@ -91,7 +91,7 @@ class ParseArgsTests(unittest.TestCase):
                         "zh",
                         "--target",
                         "1.21.4",
-                        "--sources",
+                        "--source",
                         "1.21.3",
                         "--no-such-option",
                     ]
@@ -100,7 +100,7 @@ class ParseArgsTests(unittest.TestCase):
 
     def test_platform_choices_come_from_the_registry(self) -> None:
         args = parse_args(
-            ["--target", "1.21.4", "--sources", "1.21.3", "--platform", available()[0]]
+            ["--target", "1.21.4", "--source", "1.21.3", "--platform", available()[0]]
         )
         self.assertEqual(args.platform, available()[0])
 
@@ -147,12 +147,12 @@ class StdioConfigurationTests(unittest.TestCase):
 
 class SelectionTests(unittest.TestCase):
     def test_all_expands_to_every_platform(self) -> None:
-        args = parse_args(["--target", "1.21.4", "--sources", "1.21.3"])
+        args = parse_args(["--target", "1.21.4", "--source", "1.21.3"])
         self.assertEqual(_selection(args), available())
 
     def test_single_platform(self) -> None:
         args = parse_args(
-            ["--target", "1.21.4", "--sources", "1.21.3", "--platform", available()[0]]
+            ["--target", "1.21.4", "--source", "1.21.3", "--platform", available()[0]]
         )
         self.assertEqual(_selection(args), [available()[0]])
 

@@ -185,7 +185,7 @@ class UndoCommandTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("cannot read the operation log", err)
 
-    def test_undo_rejects_target_and_sources(self) -> None:
+    def test_undo_rejects_target_and_source(self) -> None:
         path = self._apply_log()
         code, _, err = self._run(
             ["--undo", path, "--target", "1.21.4", "--lang", "en"]

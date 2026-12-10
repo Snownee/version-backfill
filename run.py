@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Run the CLI straight from a checkout, without installing.
 
-Usage: ``python run.py --target 1.21.4 --sources 1.21.3 --dry-run``
+Usage: ``python run.py --target 1.21.4 --source 1.21.3 --dry-run``
 
 等价于 ``python -m version_backfill ...``（安装后）。本脚本只负责把 ``src`` 放进
 ``sys.path``，实现都在包里。

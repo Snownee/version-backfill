@@ -78,7 +78,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "separate values with commas",
         "zh": "要补上的游戏版本（--undo 之外必填）；可重复或用逗号分隔",
     },
-    "cli.arg.sources": {
+    "cli.arg.source": {
         "en": "Source version treated as already supported (required unless --undo), "
         "comma separated; only releases already tagged with one of these are touched",
         "zh": "视为“已支持”的源版本（--undo 之外必填），逗号分隔；只处理已经带有这些版本的发布",
@@ -307,13 +307,13 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "Error: --target cannot be empty.",
         "zh": "错误：--target 不能为空。",
     },
-    "error.missing_target_sources": {
-        "en": "--target and --sources are required (or use --undo LOG).",
-        "zh": "--target 与 --sources 必填（或改用 --undo LOG）。",
+    "error.missing_target_source": {
+        "en": "--target and --source are required (or use --undo LOG).",
+        "zh": "--target 与 --source 必填（或改用 --undo LOG）。",
     },
     "error.undo_exclusive": {
-        "en": "--undo cannot be combined with --target/--sources.",
-        "zh": "--undo 不能与 --target/--sources 一起使用。",
+        "en": "--undo cannot be combined with --target/--source.",
+        "zh": "--undo 不能与 --target/--source 一起使用。",
     },
     "error.invalid_limit": {
         "en": "--limit must be a positive integer.",
@@ -324,9 +324,9 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "untouched in this run.",
         "zh": "\n注意：--limit 只处理了前 {kept} 个版本/文件，本次另有 {dropped} 个保持原样。",
     },
-    "error.empty_sources": {
-        "en": "Error: --sources cannot be empty.",
-        "zh": "错误：--sources 不能为空。",
+    "error.empty_source": {
+        "en": "Error: --source cannot be empty.",
+        "zh": "错误：--source 不能为空。",
     },
     "error.empty_modrinth_statuses": {
         "en": "Error: --modrinth-statuses cannot be empty.",

@@ -140,7 +140,7 @@ class CommandValidationsTests(unittest.TestCase):
             [
                 "--target",
                 "1.21.4",
-                "--sources",
+                "--source",
                 "1.21.3",
                 "--platform",
                 "curseforge",
@@ -156,7 +156,7 @@ class CommandValidationsTests(unittest.TestCase):
 
     def test_limit_must_be_positive(self) -> None:
         code, _, err = self._run(
-            ["--target", "1.21.4", "--sources", "1.21.3", "--limit", "0", "--lang", "en"]
+            ["--target", "1.21.4", "--source", "1.21.3", "--limit", "0", "--lang", "en"]
         )
         self.assertEqual(code, 2)
         self.assertIn("--limit", err)
@@ -176,7 +176,7 @@ class CommandValidationsTests(unittest.TestCase):
             [
                 "--target",
                 "1.21.4",
-                "--sources",
+                "--source",
                 "1.21.3",
                 "--platform",
                 "memory",
@@ -203,7 +203,7 @@ class CommandValidationsTests(unittest.TestCase):
             [
                 "--target",
                 "1.21.4",
-                "--sources",
+                "--source",
                 "1.21.3",
                 "--platform",
                 "memory",
@@ -252,7 +252,7 @@ class JsonOutputTests(unittest.TestCase):
         return [
             "--target",
             "1.21.4",
-            "--sources",
+            "--source",
             "1.21.3",
             "--platform",
             "memory",
@@ -322,6 +322,7 @@ class JsonOutputTests(unittest.TestCase):
         _, stdout, _ = self._run(self._argv("--dry-run"))
         document = json.loads(stdout)
         self.assertEqual(document["targets"], ["1.21.4"])
+        # 命令行参数是 --source，但文档里是列表，所以键名保持复数 sources。
         self.assertEqual(document["sources"], ["1.21.3"])
 
     def test_truncation_is_reported(self) -> None:
@@ -350,7 +351,7 @@ class JsonOutputTests(unittest.TestCase):
             [
                 "--target",
                 "1.21.4",
-                "--sources",
+                "--source",
                 "1.21.3",
                 "--platform",
                 "curseforge",
@@ -374,7 +375,7 @@ class JsonOutputTests(unittest.TestCase):
             [
                 "--target",
                 "1.21.4",
-                "--sources",
+                "--source",
                 "1.21.3",
                 "--platform",
                 "memory",

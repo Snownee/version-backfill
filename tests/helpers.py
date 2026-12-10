@@ -16,7 +16,7 @@ def make_args(**overrides) -> argparse.Namespace:
     values = dict(
         platform="all",
         target=["1.21.4"],
-        sources="1.21.3",
+        source="1.21.3",
         types="mod",
         dry_run=True,
         yes=False,

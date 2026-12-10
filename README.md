@@ -49,28 +49,28 @@ python -m pip install -e .
 
 ## Quick start
 
-`--target` (the version to add) and `--sources` (the versions that count as "already
-supported") are mandatory: what "up to date" means is project-specific, so the tool does
-not guess.
+`--target` (the version to add) and `--source` (the version — or comma separated versions —
+that count as "already supported") are mandatory: what "up to date" means is
+project-specific, so the tool does not guess.
 
 ```powershell
 # 1. Preview: fingerprint every request, send nothing
-version-backfill --target 1.21.4 --sources 1.21.3 --dry-run
+version-backfill --target 1.21.4 --source 1.21.3 --dry-run
 
 # 2. Apply after an interactive confirmation
-version-backfill --target 1.21.4 --sources 1.21.3
+version-backfill --target 1.21.4 --source 1.21.3
 
 # 3. Cautious first run: only the first few releases
-version-backfill --target 1.21.4 --sources 1.21.3 --limit 2 --dry-run
+version-backfill --target 1.21.4 --source 1.21.3 --limit 2 --dry-run
 
 # 4. Only one platform
-version-backfill --platform modrinth --target 1.21.4 --sources 1.21.3
+version-backfill --platform modrinth --target 1.21.4 --source 1.21.3
 
 # 5. Add several versions at once (comma separated or repeated flag)
-version-backfill --target 1.21.4,1.21.5 --sources 1.21.3 --dry-run
+version-backfill --target 1.21.4,1.21.5 --source 1.21.3 --dry-run
 
 # 6. Non-interactive (a token must already be configured)
-version-backfill --target 1.21.4 --sources 1.21.3 --yes
+version-backfill --target 1.21.4 --source 1.21.3 --yes
 
 # 7. Changed your mind? Restore what an earlier run wrote (see "Undoing a run")
 version-backfill --undo logs/version_backfill/20261211-041714-68548.jsonl --dry-run
@@ -86,7 +86,7 @@ no platform is left. The default project type is `mod`; use `--types all` for ev
 | `--version` | Print the version and exit |
 | `--platform all\|modrinth\|curseforge` | Platform to process (default `all`) |
 | `--target` | **Required unless `--undo`.** Version to add; repeatable or comma separated |
-| `--sources` | **Required unless `--undo`.** Versions treated as already supported, comma separated |
+| `--source` | **Required unless `--undo`.** Versions treated as already supported, comma separated |
 | `--limit N` | Only process the first N releases (default: no limit) |
 | `--json` | Print one JSON document on stdout (progress moves to stderr) |
 | `--undo LOG` | Restore the tags recorded in `LOG` instead of backfilling |
@@ -180,7 +180,7 @@ read — progress lines, warnings, the confirmation prompt — moves to stderr, 
 CI step) always receives one valid document and nothing else:
 
 ```powershell
-version-backfill --target 1.21.4 --sources 1.21.3 --dry-run --json | jq .totals
+version-backfill --target 1.21.4 --source 1.21.3 --dry-run --json | jq .totals
 version-backfill --undo <log> --json --yes | jq '.platforms[].releases[] | select(.result != "success")'
 ```
 
@@ -188,7 +188,7 @@ The document describes both `apply` and `--undo` runs:
 
 ```json
 {
-  "version": "0.4.0",
+  "version": "0.5.0",
   "mode": "apply",
   "dry_run": false,
   "ok": false,

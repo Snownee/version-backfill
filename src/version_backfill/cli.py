@@ -88,8 +88,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=t("cli.arg.target"),
     )
     parser.add_argument(
-        "--sources",
-        help=t("cli.arg.sources"),
+        "--source",
+        help=t("cli.arg.source"),
     )
     parser.add_argument(
         "--types",
@@ -143,10 +143,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     set_language(args.lang)
     if args.undo:
         # --undo 走的是日志还原，不需要也不该混入版本筛选条件。
-        if args.target or args.sources:
+        if args.target or args.source:
             parser.error(t("error.undo_exclusive"))
-    elif args.target is None or args.sources is None:
-        parser.error(t("error.missing_target_sources"))
+    elif args.target is None or args.source is None:
+        parser.error(t("error.missing_target_source"))
     if args.limit is not None and args.limit < 1:
         parser.error(t("error.invalid_limit"))
     return args
@@ -857,10 +857,10 @@ def _run(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
         print(t("error.empty_target"), file=sys.stderr)
         report.warn(t("error.empty_target"))
         return 2
-    sources = frozenset(split_values(args.sources))
+    sources = frozenset(split_values(args.source))
     if not sources:
-        print(t("error.empty_sources"), file=sys.stderr)
-        report.warn(t("error.empty_sources"))
+        print(t("error.empty_source"), file=sys.stderr)
+        report.warn(t("error.empty_source"))
         return 2
 
     args.targets = tuple(targets)
