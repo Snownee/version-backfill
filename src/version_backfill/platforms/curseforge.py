@@ -15,10 +15,12 @@ from typing import Any, Iterable, Mapping
 
 from ..http import ApiError, post_multipart, request_json
 from ..i18n import t
-from ..models import Candidate, Project, Query, Release
+from ..models import CHANNEL_FIELD, Candidate, ChannelState, Project, Query, Release
+from ..promotion import Entry, Scan, select
 from ..util import (
     as_int,
     dedupe,
+    normalize_loaders,
     parse_timestamp,
     read_token_file,
     resolve_token,
@@ -53,6 +55,8 @@ STATUS_NAMES = {
 
 #: 发布类型（渠道）：后台用的是数字，和 Modrinth 的 release/beta/alpha 对应。
 RELEASE_TYPES = {1: "release", 2: "beta", 3: "alpha"}
+#: 反向映射：改发布类型时要发回去的数字。
+RELEASE_TYPE_IDS = {name: value for value, name in RELEASE_TYPES.items()}
 
 _FILE_PAGE_SIZE = 50
 
@@ -66,6 +70,7 @@ def _authors_url(path: str, params: dict) -> str:
 class CurseForgePlatform(PlatformAdapter):
     key = "curseforge"
     title = "CurseForge"
+    supports_channels = True
 
     #: 后台索引有延迟，写完之后要等几秒才读得到。
     verify_attempts = 5
@@ -85,6 +90,10 @@ class CurseForgePlatform(PlatformAdapter):
         self.by_id: dict[int, dict] = {}
         self.by_name: dict[str, list[dict]] = {}
         self._env_cache: dict[str, list[str]] = {}
+        #: project_id -> 归一化后的发布列表；改发布类型的扫描与写前复查共用。
+        self._channel_cache: dict[str, list[Entry]] = {}
+        #: release_id -> 后台返回的文件行（整表回写时要原样带回 gameVersions 的 ID）。
+        self._channel_rows: dict[str, dict] = {}
 
     @classmethod
     def add_arguments(cls, parser) -> None:
@@ -120,6 +129,13 @@ class CurseForgePlatform(PlatformAdapter):
             {int(item) for item in raw}
         except ValueError:
             raise UsageError(t("error.invalid_curseforge_statuses")) from None
+        # 改发布类型时 environment 是原样带回去的，策略参数没有意义；显式传了就别装作
+        # 它生效了（auto 是默认值，无法区分“没传”和“传了 auto”，只拦其余取值）。
+        if (
+            getattr(args, "set_version_type", None)
+            and args.curseforge_environment != "auto"
+        ):
+            raise UsageError(t("curseforge.error.environment_promote"))
         token_file = getattr(args, "curseforge_token_file", None)
         if token_file:
             try:
@@ -366,15 +382,139 @@ class CurseForgePlatform(PlatformAdapter):
         self._env_cache[slug] = names
         return names
 
-    def write_versions(
-        self, project_id: str, release_id: str, payload: Mapping[str, Any]
+    # -- 改发布类型 ---------------------------------------------------------
+    #
+    # 后台的 update-file 没有部分更新：``gameVersions`` 是整表替换。所以“只改渠道”
+    # 只能把写入前读到的 ID 原样带回，并在写前复查、写后等值校验。这里刻意不调用
+    # ``_pick_target_id`` / ``_environment_ids``——它们是整条链路里唯一会重新推导标签
+    # 的地方，也是唯一可能悄悄改动 Minecraft 版本的地方。
+
+    def channel_entries(self, project: Project, refresh: bool = False) -> list[Entry]:
+        cached = self._channel_cache.get(project.id)
+        if cached is not None and not refresh:
+            return cached
+        # 这里不按 gameVersions 过滤：要判断“哪个最新”，必须看到该版本的全部发布，
+        # 包括那些渠道比来源更低的（它们同样可能占据“最新”这个位置）。
+        rows = self._project_files(int(project.id), {})
+        entries: list[Entry] = []
+        for row in rows:
+            release_id = str(row["id"])
+            self._channel_rows[release_id] = row
+            raw = row.get("gameVersions") or []
+            entries.append(
+                Entry(
+                    release_id=release_id,
+                    label=str(row.get("displayName") or row["id"]),
+                    channel=RELEASE_TYPES.get(as_int(row.get("releaseType"))) or "",
+                    tags=frozenset(str(item["Label"]) for item in raw),
+                    loaders=normalize_loaders(item["Label"] for item in raw),
+                    published=parse_timestamp(
+                        row.get("dateCreated") or row.get("fileDate")
+                    ),
+                    tag_ids=tuple(
+                        int(item["ID"]) for item in raw if "ID" in item
+                    ),
+                )
+            )
+        self._channel_cache[project.id] = entries
+        return entries
+
+    def channel_candidates(
+        self, project: Project, query: Query
+    ) -> tuple[list[Candidate], Scan]:
+        entries = self.channel_entries(project)
+        scan = select(
+            entries,
+            sorted(query.sources),
+            query.version_types,
+            str(query.target_channel or ""),
+        )
+        target = str(query.target_channel or "")
+        found: list[Candidate] = []
+        for pick in scan.picks:
+            entry = pick.entry
+            row = self._channel_rows.get(entry.release_id) or {}
+            raw = row.get("gameVersions") or []
+            current = tuple(str(item["Label"]) for item in raw)
+            tag_ids = [int(item["ID"]) for item in raw if "ID" in item]
+            found.append(
+                Candidate(
+                    project=project,
+                    release=Release(
+                        platform=self.key,
+                        project_id=project.id,
+                        id=entry.release_id,
+                        label=entry.label,
+                        status=STATUS_NAMES.get(
+                            row.get("status"), str(row.get("status"))
+                        ),
+                        current=current,
+                        channel=entry.channel,
+                        loaders=entry.loaders,
+                        published=entry.published,
+                    ),
+                    planned=current,
+                    payload={CHANNEL_FIELD: target},
+                    # 还原 = 渠道回旧值 + 标签 ID 原样回传（整表回写必须带）。
+                    revert={
+                        "fileID": int(entry.release_id),
+                        CHANNEL_FIELD: entry.channel,
+                        "gameVersions": tag_ids,
+                    },
+                    url=(
+                        f"https://www.curseforge.com/minecraft/{project.kind}"
+                        f"/{project.slug}/files/{entry.release_id}"
+                    ),
+                    field=CHANNEL_FIELD,
+                    latest_for=pick.latest_for,
+                )
+            )
+        found.sort(key=lambda item: (item.release.label.lower(), item.release.id))
+        return found, scan
+
+    def write_channel(
+        self,
+        project_id: str,
+        release_id: str,
+        channel: str,
+        tag_ids: Iterable[int] = (),
     ) -> None:
-        """POST update-file：gameVersions 是全量替换，必须带上 environment。"""
+        """update-file 整表回写：渠道换掉，gameVersions 原样带回。"""
+        ids = [int(item) for item in tag_ids]
+        if not ids:
+            # 没有标签快照就整表回写，等于把该文件的版本标签清空——宁可不写。
+            raise PlatformError(
+                t("curseforge.error.no_tag_snapshot", release=release_id)
+            )
+        self._update_file(
+            project_id,
+            {
+                "fileID": int(release_id),
+                "releaseType": RELEASE_TYPE_IDS[channel],
+                "gameVersions": ids,
+            },
+        )
+
+    def read_release(self, project_id: str, release_id: str) -> ChannelState | None:
+        for row in self._project_files(int(project_id), {}):
+            if int(row["id"]) == int(release_id):
+                raw = row.get("gameVersions") or []
+                return ChannelState(
+                    channel=RELEASE_TYPES.get(as_int(row.get("releaseType"))) or "",
+                    tags=frozenset(str(item["Label"]) for item in raw),
+                    tag_ids=tuple(int(item["ID"]) for item in raw if "ID" in item),
+                )
+        return None
+
+    def channel_request_summary(self, candidate: Candidate) -> str:
+        return f"POST project {candidate.project.id} update-file"
+
+    def _update_file(self, project_id: str, metadata: Mapping[str, Any]) -> None:
         try:
             post_multipart(
                 f"{SITE_BASE}/api/projects/{project_id}/update-file",
                 "metadata",
-                dict(payload),
+                dict(metadata),
                 headers=self._headers(),
             )
         except ApiError as exc:
@@ -383,6 +523,12 @@ class CurseForgePlatform(PlatformAdapter):
                     t("curseforge.error.environment_required")
                 ) from None
             raise
+
+    def write_versions(
+        self, project_id: str, release_id: str, payload: Mapping[str, Any]
+    ) -> None:
+        """POST update-file：gameVersions 是全量替换，必须带上 environment。"""
+        self._update_file(project_id, payload)
 
     def read_versions(
         self, project_id: str, release_id: str, hint_ids: Iterable[int] = ()

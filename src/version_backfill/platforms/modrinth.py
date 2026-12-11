@@ -8,10 +8,12 @@ from typing import Any, Iterable, Mapping
 
 from ..http import ApiError, request_json
 from ..i18n import t
-from ..models import Candidate, Project, Query, Release
+from ..models import CHANNEL_FIELD, Candidate, ChannelState, Project, Query, Release
+from ..promotion import Entry, Scan, select
 from ..util import (
     as_int,
     dedupe,
+    normalize_loaders,
     parse_timestamp,
     read_token_file,
     resolve_token,
@@ -27,6 +29,7 @@ API_BASE = os.environ.get("MODRINTH_API_BASE", "https://api.modrinth.com/v2").rs
 class ModrinthPlatform(PlatformAdapter):
     key = "modrinth"
     title = "Modrinth"
+    supports_channels = True
 
     def __init__(self, args) -> None:
         super().__init__(args)
@@ -37,6 +40,10 @@ class ModrinthPlatform(PlatformAdapter):
         self.statuses = frozenset(split_values(args.modrinth_statuses))
         self.me: dict | None = None
         self._catalog: frozenset[str] | None = None
+        #: project_id -> 归一化后的发布列表；改发布类型的扫描与写前复查共用。
+        self._channel_cache: dict[str, list[Entry]] = {}
+        #: release_id -> 原始 version 对象（保留 game_versions 原序，报告里照抄）。
+        self._channel_raw: dict[str, dict] = {}
 
     @classmethod
     def add_arguments(cls, parser) -> None:
@@ -164,6 +171,121 @@ class ModrinthPlatform(PlatformAdapter):
             )
         found.sort(key=lambda candidate: candidate.release.label)
         return found
+
+    # -- 改发布类型 ---------------------------------------------------------
+    #
+    # ``PATCH /version/{id}`` 是部分更新：只发 version_type，game_versions 根本不出现在
+    # 请求体里。这是“不修改 Minecraft 版本”最理想的路径——不需要回写标签快照。
+
+    def channel_entries(self, project: Project, refresh: bool = False) -> list[Entry]:
+        cached = self._channel_cache.get(project.id)
+        if cached is not None and not refresh:
+            return cached
+        versions = (
+            request_json(
+                "GET",
+                f"{API_BASE}/project/{project.id}/version",
+                headers=self._headers(),
+            )
+            or []
+        )
+        entries: list[Entry] = []
+        for version in versions:
+            if version.get("status") not in self.statuses:
+                # 草稿、定时发布、已归档都不算“发布过”，不能被选成最新。
+                continue
+            release_id = str(version["id"])
+            self._channel_raw[release_id] = version
+            entries.append(
+                Entry(
+                    release_id=release_id,
+                    label=str(version.get("version_number") or release_id),
+                    channel=str(version.get("version_type") or ""),
+                    tags=frozenset(version.get("game_versions") or ()),
+                    loaders=normalize_loaders(version.get("loaders")),
+                    published=parse_timestamp(
+                        version.get("date_published") or version.get("date_created")
+                    ),
+                )
+            )
+        self._channel_cache[project.id] = entries
+        return entries
+
+    def channel_candidates(
+        self, project: Project, query: Query
+    ) -> tuple[list[Candidate], Scan]:
+        entries = self.channel_entries(project)
+        scan = select(
+            entries,
+            sorted(query.sources),
+            query.version_types,
+            str(query.target_channel or ""),
+        )
+        target = str(query.target_channel or "")
+        found: list[Candidate] = []
+        for pick in scan.picks:
+            entry = pick.entry
+            version = self._channel_raw.get(entry.release_id) or {}
+            current = tuple(version.get("game_versions") or ())
+            found.append(
+                Candidate(
+                    project=project,
+                    release=Release(
+                        platform=self.key,
+                        project_id=project.id,
+                        id=entry.release_id,
+                        label=entry.label,
+                        status=str(version.get("status") or ""),
+                        current=current,
+                        channel=entry.channel,
+                        loaders=entry.loaders,
+                        published=entry.published,
+                    ),
+                    # 标签不变；读回校验要求它与写前完全相等。
+                    planned=current,
+                    payload={CHANNEL_FIELD: target},
+                    revert={CHANNEL_FIELD: entry.channel},
+                    url=(
+                        f"https://modrinth.com/{project.kind}/{project.slug}"
+                        f"/version/{entry.label}"
+                    ),
+                    field=CHANNEL_FIELD,
+                    latest_for=pick.latest_for,
+                )
+            )
+        found.sort(key=lambda item: (item.release.label, item.release.id))
+        return found, scan
+
+    def write_channel(
+        self,
+        project_id: str,
+        release_id: str,
+        channel: str,
+        tag_ids: Iterable[int] = (),
+    ) -> None:
+        """只发 version_type——请求体里没有 game_versions，平台不会动它。"""
+        request_json(
+            "PATCH",
+            f"{API_BASE}/version/{release_id}",
+            headers=self._headers(),
+            payload={CHANNEL_FIELD: channel},
+        )
+
+    def read_release(self, project_id: str, release_id: str) -> ChannelState | None:
+        data = request_json(
+            "GET",
+            f"{API_BASE}/version/{release_id}",
+            headers=self._headers(),
+        )
+        if not data:
+            return None
+        return ChannelState(
+            channel=str(data.get("version_type") or ""),
+            tags=frozenset(data.get("game_versions") or ()),
+        )
+
+    def channel_request_summary(self, candidate: Candidate) -> str:
+        return f"PATCH /version/{candidate.release.id}"
 
     def write_versions(
         self, project_id: str, release_id: str, payload: Mapping[str, Any]

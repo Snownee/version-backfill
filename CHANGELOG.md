@@ -11,6 +11,41 @@ it.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-11
+
+### Added
+
+- `--set-version-type release|beta|alpha`: change a release's **type** instead of adding
+  version tags. Only upgrades are accepted (`alpha < beta < release`), `--target` is
+  rejected, and `--source` stays mandatory as the scope. `--version-types` names the
+  channel(s) to upgrade from.
+- Selection is "the newest publish per (project, game version, loader)" and never falls
+  back: when the newest one already has the target type, that stream is skipped and older
+  betas are left alone. Loaders come from a fixed vocabulary (`forge`, `fabric`,
+  `neoforge`, `quilt`, `rift`, `liteloader`, exact match, so `forge` and `neoforge` never
+  merge); a release with no recognizable loader forms its own stream. Ties are broken by
+  release ID, so the same data always picks the same release.
+- The game version tags are provably untouched: Modrinth gets a partial `PATCH` whose body
+  is only `version_type`; CurseForge gets its `gameVersions` ID list echoed back verbatim
+  (environment and loader entries included, never re-derived). Before writing, the release
+  is read again and skipped if a newer publish appeared (`no_longer_latest`) or its tags
+  changed (`changed_since_scan`); after writing, verification requires the new type **and**
+  an unchanged tag set (equality, not "contains").
+- The scan is reported per (game version × loader) with the number of publishes seen,
+  candidates and skip reasons, both on screen and in `--json` (`platforms[].scan`,
+  `releases[].latest_for`).
+- `--undo` restores a promotion by replaying the recorded type, with the same
+  changed-since-write safety net as tag restores.
+
+### Changed
+
+- `--json` gained `operation`, `channel`, `releases[].field` and `releases[].latest_for`;
+  `from` / `to` now describe the field that changed (`["beta"]` → `["release"]` for a
+  promotion). Tag runs keep the previous shape.
+- The adapter interface gained an optional release-type half (`supports_channels`,
+  `channel_candidates`, `write_channel`, `read_release`). A platform without it is named
+  in a warning instead of being silently skipped.
+
 ## [0.8.0] - 2026-12-11
 
 ### Added

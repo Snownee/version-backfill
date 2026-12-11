@@ -23,6 +23,37 @@ PROJECT_KINDS = frozenset({"mod", "modpack", "resourcepack", "shader", "datapack
 #: 发布类型（渠道）词表；两个平台的数值/字符串取值由各适配器翻译。
 VERSION_TYPES = frozenset({"release", "beta", "alpha"})
 
+#: 渠道的高低次序：只允许往上调（alpha → beta → release）。
+#:
+#: 单列一张表而不是比较字符串：``release`` 与 ``alpha`` 的字典序毫无意义，而“只允许
+#: 升级”这条策略必须在参数解析阶段就失败，不能等到写了一半才发现方向反了。
+CHANNEL_RANK = {"alpha": 0, "beta": 1, "release": 2}
+
+#: loader 词表（统一小写，精确匹配）。
+#:
+#: 精确匹配是刻意的：``forge`` 与 ``neoforge`` 必须分开，前缀匹配会把它们并成一条流。
+#: 两个平台给的写法不同（Modrinth 是小写列表，CurseForge 是 ``Forge``/``NeoForge``
+#: 这样的标签），归一化在这里做一次，promotion 只认归一化后的名字。
+LOADERS = frozenset({"forge", "fabric", "neoforge", "quilt", "rift", "liteloader"})
+
+#: 认不出 loader 的发布（数据包、资源包之类）归到这条流；空串是有意的哨兵。
+NO_LOADER = ""
+
+
+def normalize_loaders(values) -> frozenset[str]:
+    """把平台给的 loader 取值归一成词表内的名字；认不出时归入“无 loader”流。
+
+    返回集合永远非空：否则一个没有 loader 概念的发布会从所有流里消失，而且不会有
+    任何提示——那是这个工具最不想要的失败方式。
+    """
+    names = {
+        str(value).strip().lower()
+        for value in values or ()
+        if str(value).strip()
+    }
+    known = frozenset(name for name in names if name in LOADERS)
+    return known or frozenset({NO_LOADER})
+
 #: 相对时间：``7d`` / ``2w`` / ``3mo`` / ``1y``，一律从“现在”往前数。
 _RELATIVE_TIME = re.compile(r"^(\d+)(d|w|mo|y)$")
 #: 只写日期（按 UTC 的一天处理）。

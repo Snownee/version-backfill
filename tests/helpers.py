@@ -26,6 +26,7 @@ def make_args(**overrides) -> argparse.Namespace:
         lang="en",
         undo=None,
         force=False,
+        set_version_type=None,
         modrinth_user="someone",
         modrinth_statuses="listed",
         curseforge_role="owner",

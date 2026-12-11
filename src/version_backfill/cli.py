@@ -13,7 +13,7 @@ from ._version import __version__
 from .audit import AuditLog, default_log_path
 from .http import ApiError
 from .i18n import SUPPORTED_LANGUAGES, join, set_language, t
-from .models import Candidate, Query
+from .models import CHANNEL_FIELD, TAG_FIELD, Candidate, Query
 from .platforms import (
     PlatformAdapter,
     PlatformError,
@@ -21,10 +21,17 @@ from .platforms import (
     available,
     get_platform,
 )
+from .promotion import (
+    SKIP_ALREADY_TARGET,
+    SKIP_OTHER_CHANNEL,
+    SKIP_UNDATED,
+    Scan,
+)
 from .report import ReleaseReport, Report
 from .selection import Selection, TimeWindow, parse_specs
 from .undo import UndoError, attempted_count, load_records, undoable_events
 from .util import (
+    CHANNEL_RANK,
     PROJECT_KINDS,
     VERSION_TYPES,
     parse_time_bound,
@@ -136,6 +143,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="TYPES",
         help=t("cli.arg.version_types"),
     )
+    parser.add_argument(
+        "--set-version-type",
+        choices=["release", "beta", "alpha"],
+        metavar="TYPE",
+        help=t("cli.arg.set_version_type"),
+    )
     parser.add_argument("--dry-run", action="store_true", help=t("cli.arg.dry_run"))
     parser.add_argument("--yes", action="store_true", help=t("cli.arg.yes"))
     parser.add_argument(
@@ -182,19 +195,40 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # 命令行上的 --lang 优先于预扫描结果（正常情况下两者一致）。
     set_language(args.lang)
     _validate_type_vocabulary(args, parser)
+    # --version-types 要在模式校验之前归一：改发布类型模式把它当作“来源渠道”，
+    # 空集合和拼错的值必须在这里就失败。
+    args.version_types = _version_types(args.version_types, parser)
     if args.undo:
-        # --undo 走的是日志还原，不需要也不该混入任何筛选条件。
-        if args.target or args.source:
+        # --undo 走的是日志还原，不需要也不该混入任何筛选或动作参数。
+        if args.target or args.source or args.set_version_type:
             parser.error(t("error.undo_exclusive"))
         if _has_filters(args):
             parser.error(t("error.undo_filter"))
+    elif args.set_version_type:
+        # 改发布类型模式：不补标签，所以 --target 没有意义；--source 决定范围，
+        # --version-types 决定从哪些渠道升级。三者缺一都会导致“范围不明”，而范围
+        # 不明的批量写入正是这个工具最怕的事。
+        if args.target:
+            parser.error(t("error.promote_no_target"))
+        if not args.source:
+            parser.error(t("error.promote_needs_source"))
+        if not args.version_types:
+            parser.error(t("error.promote_needs_channels"))
+        for channel in sorted(args.version_types):
+            if CHANNEL_RANK[channel] >= CHANNEL_RANK[args.set_version_type]:
+                parser.error(
+                    t(
+                        "error.promote_direction",
+                        source=channel,
+                        target=args.set_version_type,
+                    )
+                )
     elif args.target is None or args.source is None:
         parser.error(t("error.missing_target_source"))
     if args.limit is not None and args.limit < 1:
         parser.error(t("error.invalid_limit"))
     if args.min_downloads is not None and args.min_downloads < 0:
         parser.error(t("error.invalid_min_downloads"))
-    args.version_types = _version_types(args.version_types, parser)
     args.time_window = _time_window(args.updated_since, args.updated_until, parser)
     return args
 
@@ -304,6 +338,26 @@ def _build_adapters(
         print(t("platform.account", title=adapter.title, account=label))
         adapters.append(adapter)
     return adapters
+
+
+def _channel_capable(
+    adapters: list[PlatformAdapter], audit: AuditLog, report: Report
+) -> list[PlatformAdapter]:
+    """改发布类型只支持声明了 ``supports_channels`` 的平台。
+
+    不支持的平台要明说并跳过：静默地什么都不做，对一个会写线上数据的工具是最坏的
+    失败方式——看上去一切正常。
+    """
+    capable: list[PlatformAdapter] = []
+    for adapter in adapters:
+        if adapter.supports_channels:
+            capable.append(adapter)
+            continue
+        message = t("error.no_channel_support", title=adapter.title)
+        report.warn(message)
+        print(message, file=sys.stderr)
+        audit.event("platform_skip", platform=adapter.key, error=message)
+    return capable
 
 
 def _resolve_targets(
@@ -456,9 +510,15 @@ def _collect(
                 )
             )
         candidates: list[Candidate] = []
+        scans: list[Scan] = []
         for project in selected:
             try:
-                candidates.extend(adapter.candidates(project, scoped))
+                if scoped.target_channel:
+                    found, scan = adapter.channel_candidates(project, scoped)
+                    candidates.extend(found)
+                    scans.append(scan)
+                else:
+                    candidates.extend(adapter.candidates(project, scoped))
             except Exception as exc:
                 message = _describe_error(exc)
                 audit.event(
@@ -478,14 +538,29 @@ def _collect(
                     ),
                     file=sys.stderr,
                 )
+        if scans:
+            # 扫描明细要汇总并打出来：0 条候选时，“扫了 40 个项目”和“扫了 40 个
+            # 项目但全是 release”是完全不同的两件事，用户必须能分清。
+            merged = Scan()
+            for scan in scans:
+                merged.merge(scan)
+            report.platform(adapter.key, adapter.title).scan = merged.as_dict()
+            _print_scan(adapter, merged, str(scoped.target_channel or ""))
         for candidate in candidates:
             item = report.release(adapter.key, candidate.release.id)
             item.project_id = candidate.project.id
             item.project = candidate.project.title
             item.release = candidate.release.label
             item.url = candidate.url
-            item.before = tuple(candidate.release.current)
-            item.after = tuple(candidate.planned)
+            item.field = candidate.field
+            item.latest_for = candidate.latest_for
+            if candidate.field == CHANNEL_FIELD:
+                # from/to 描述的是“被改的那个字段”，改渠道时就是渠道本身。
+                item.before = (candidate.release.channel,)
+                item.after = (str(candidate.payload.get(CHANNEL_FIELD) or ""),)
+            else:
+                item.before = tuple(candidate.release.current)
+                item.after = tuple(candidate.planned)
         audit.event(
             "platform_scan",
             platform=adapter.key,
@@ -512,6 +587,8 @@ def _log_plan(plans, audit: AuditLog) -> None:
                 planned=list(candidate.planned),
                 payload=dict(candidate.payload),
                 revert=dict(candidate.revert),
+                field=candidate.field,
+                latest_for=[list(pair) for pair in candidate.latest_for],
                 note=candidate.note,
                 url=candidate.url,
             )
@@ -555,14 +632,112 @@ def _display(plans, targets: tuple[str, ...]) -> int:
     return total
 
 
+def _skip_label(reason: str, target: str = "") -> str:
+    """跳过原因的本地化短标签；未知原因原样返回（i18n 不该让命令失败）。"""
+    if reason == SKIP_ALREADY_TARGET:
+        return t("promotion.skip.latest_already_target", target=target)
+    return t(f"promotion.skip.{reason}")
+
+
+def _loader_label(loader: str) -> str:
+    return loader or t("display.no_loader")
+
+
+def _latest_label(pairs) -> str:
+    items = [f"{version} · {_loader_label(loader)}" for version, loader in pairs]
+    return t("display.latest_for", list=join(items))
+
+
+def _print_scan(adapter, scan: Scan, target: str) -> None:
+    """按 (游戏版本 × loader) 打出扫描明细，让“为什么只有这么几条”可解释。"""
+    if not scan.streams:
+        return
+    print(t("display.scan_header", title=adapter.title))
+    for version in sorted(scan.streams):
+        for loader in sorted(scan.streams[version]):
+            counts = scan.streams[version][loader]
+            details = []
+            for reason in (SKIP_ALREADY_TARGET, SKIP_OTHER_CHANNEL, SKIP_UNDATED):
+                count = counts.get(reason, 0)
+                if count:
+                    details.append(
+                        t(
+                            "display.scan_detail",
+                            count=count,
+                            label=_skip_label(reason, target),
+                        )
+                    )
+            print(
+                t(
+                    "display.scan_line",
+                    version=version,
+                    loader=_loader_label(loader),
+                    published=counts.get("published", 0),
+                    candidates=counts.get("candidates", 0),
+                    details=("  (" + join(details) + ")") if details else "",
+                )
+            )
+
+
+def _display_promote(plans, target: str, sources) -> int:
+    total = sum(len(candidates) for _, _, candidates in plans)
+    if total == 0:
+        print(t("display.promote_nothing"))
+        return 0
+    print(
+        t(
+            "display.promote_summary",
+            total=total,
+            sources=join(sorted(sources)),
+            target=target,
+        )
+    )
+    for adapter, project_count, candidates in plans:
+        print(
+            t(
+                "display.platform",
+                title=adapter.title,
+                projects=project_count,
+                pending=len(candidates),
+            )
+        )
+        groups: dict = {}
+        for candidate in candidates:
+            groups.setdefault(candidate.project, []).append(candidate)
+        index = 0
+        for project, items in groups.items():
+            index += 1
+            print(f"  {index}. {project.title} — {project.url}")
+            for candidate in items:
+                note = (
+                    t("display.note", note=_latest_label(candidate.latest_for))
+                    if candidate.latest_for
+                    else ""
+                )
+                print(
+                    t(
+                        "display.promote_candidate",
+                        release=candidate.release.label,
+                        status=candidate.release.status,
+                        current=candidate.release.channel,
+                        planned=target,
+                        note=note,
+                    )
+                )
+    return total
+
+
 def _preview(plans) -> None:
     print(t("display.preview"))
     for adapter, _, candidates in plans:
         for candidate in candidates:
             payload = json.dumps(dict(candidate.payload), ensure_ascii=False)
-            print(
-                f"  [{adapter.title}] {adapter.request_summary(candidate)}  {payload}"
+            summary = (
+                adapter.channel_request_summary(candidate)
+                if candidate.field == CHANNEL_FIELD
+                else adapter.request_summary(candidate)
             )
+            print(f"  [{adapter.title}] {summary}  {payload}")
 
 
 def _describe_error(exc: BaseException) -> str:
@@ -609,6 +784,46 @@ def _apply(plans, audit: AuditLog, report: Report) -> int:
         for candidate in candidates:
             item = report.release(adapter.key, candidate.release.id)
             print(f"\n→ [{adapter.title}] {candidate.project.title} / {candidate.release.label}")
+            # 写入前复查：扫描到开始写之间可能有人发了新文件或改了标签。复查失败
+            # 时不写——拿旧快照回写正是会把别人改动盖掉的那种事故。
+            try:
+                reason = adapter.preflight(candidate)
+            except Exception as exc:
+                failed += 1
+                message = _describe_error(exc)
+                item.result = "error"
+                item.error = message
+                print(t("apply.failed", error=message))
+                audit.event(
+                    "apply_result",
+                    platform=adapter.key,
+                    project_id=candidate.project.id,
+                    release_id=candidate.release.id,
+                    result="error",
+                    error=message,
+                )
+                continue
+            if reason:
+                item.result = "skipped"
+                item.reason = reason
+                audit.event(
+                    "apply_result",
+                    platform=adapter.key,
+                    project_id=candidate.project.id,
+                    release_id=candidate.release.id,
+                    result="skipped",
+                    reason=reason,
+                )
+                print(
+                    t(
+                        "apply.skipped_before_write",
+                        reason=_skip_label(
+                            reason,
+                            str(candidate.payload.get(CHANNEL_FIELD) or ""),
+                        ),
+                    )
+                )
+                continue
             audit.event(
                 "apply_start",
                 platform=adapter.key,
@@ -646,7 +861,15 @@ def _apply(plans, audit: AuditLog, report: Report) -> int:
                 success += 1
                 item.result = "success"
                 item.verified = True
-                print(t("apply.success", planned=", ".join(candidate.planned)))
+                if candidate.field == CHANNEL_FIELD:
+                    print(
+                        t(
+                            "apply.success_channel",
+                            channel=str(candidate.payload.get(CHANNEL_FIELD) or ""),
+                        )
+                    )
+                else:
+                    print(t("apply.success", planned=", ".join(candidate.planned)))
                 audit.event(
                     "apply_result",
                     platform=adapter.key,
@@ -711,6 +934,8 @@ class _UndoPlan:
     restore: dict
     expected: tuple[str, ...]
     hints: tuple[int, ...]
+    #: 这次写入改的是哪个字段；旧日志没有记，默认当作补标签。
+    field: str = TAG_FIELD
 
 
 def _release_label(event) -> str:
@@ -747,6 +972,20 @@ def _display_undo(plans: list[_UndoPlan], path: str) -> None:
         for plan in items:
             index += 1
             event = plan.event
+            if plan.field == CHANNEL_FIELD:
+                print(
+                    t(
+                        "undo.line_channel",
+                        index=index,
+                        project=event.get("project") or "",
+                        release=event.get("release") or event.get("release_id") or "",
+                        current=str(
+                            (event.get("payload") or {}).get(CHANNEL_FIELD) or ""
+                        ),
+                        target=str(plan.restore.get(CHANNEL_FIELD) or ""),
+                    )
+                )
+                continue
             print(
                 t(
                     "undo.line",
@@ -782,6 +1021,7 @@ def _apply_undo(plans: list[_UndoPlan], audit: AuditLog, report: Report) -> int:
             project_id = str(event.get("project_id") or "")
             release_id = str(event.get("release_id") or "")
             item = report.release(adapter.key, release_id)
+            item.field = plan.field
             print(t("undo.applying", title=adapter.title, release=_release_label(event)))
             audit.event(
                 "undo_start",
@@ -791,7 +1031,7 @@ def _apply_undo(plans: list[_UndoPlan], audit: AuditLog, report: Report) -> int:
                 payload=dict(plan.restore),
             )
             try:
-                adapter.write_versions(project_id, release_id, plan.restore)
+                adapter.apply_restore(project_id, release_id, plan.field, plan.restore)
             except Exception as exc:
                 failed += 1
                 message = _describe_error(exc)
@@ -808,9 +1048,18 @@ def _apply_undo(plans: list[_UndoPlan], audit: AuditLog, report: Report) -> int:
                 )
                 continue
             try:
-                verified = adapter.restored(
-                    project_id, release_id, plan.expected, plan.hints
-                )
+                if plan.field == CHANNEL_FIELD:
+                    verified = adapter.restored_channel(
+                        project_id,
+                        release_id,
+                        str(plan.restore.get(CHANNEL_FIELD) or ""),
+                        plan.expected,
+                        plan.hints,
+                    )
+                else:
+                    verified = adapter.restored(
+                        project_id, release_id, plan.expected, plan.hints
+                    )
             except Exception as exc:  # 读回失败不应掩盖写入结果
                 message = _describe_error(exc)
                 print(t("apply.verify_error", error=message))
@@ -820,7 +1069,15 @@ def _apply_undo(plans: list[_UndoPlan], audit: AuditLog, report: Report) -> int:
                 success += 1
                 item.result = "success"
                 item.verified = True
-                print(t("undo.success", tags=join(plan.expected)))
+                if plan.field == CHANNEL_FIELD:
+                    print(
+                        t(
+                            "undo.success_channel",
+                            channel=str(plan.restore.get(CHANNEL_FIELD) or ""),
+                        )
+                    )
+                else:
+                    print(t("undo.success", tags=join(plan.expected)))
                 audit.event(
                     "undo_result",
                     platform=adapter.key,
@@ -922,8 +1179,17 @@ def _undo(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
         item.project = str(event.get("project") or "")
         item.release = str(event.get("release") or "")
         item.url = str(event.get("url") or "")
-        item.before = tuple(event.get("planned") or ())
-        item.after = tuple(event.get("current") or ())
+        item.field = str(event.get("field") or TAG_FIELD)
+        if item.field == CHANNEL_FIELD:
+            item.before = (
+                str((event.get("payload") or {}).get(CHANNEL_FIELD) or ""),
+            )
+            item.after = (
+                str((event.get("revert") or {}).get(CHANNEL_FIELD) or ""),
+            )
+        else:
+            item.before = tuple(event.get("planned") or ())
+            item.after = tuple(event.get("current") or ())
         return item
 
     def skip(reason: str, platform: str, event, why: str = "", **fields) -> None:
@@ -962,17 +1228,50 @@ def _undo(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
 
         expected = tuple(event.get("current") or ())
         planned = tuple(event.get("planned") or ())
+        field = str(event.get("field") or TAG_FIELD)
         hints = _hint_ids(event.get("payload"), restore)
         if not args.force:
             # 安全网：只有“写入之后没有任何变化”的 release 才自动还原。少了一个
             # 标签说明有人手动改过，多了一个说明后来加过别的版本；两种情况下直接
             # 还原都会盖掉别人的改动，所以默认跳过，--force 才动手。
+            #
+            # 改发布类型的记录不能只比标签：那里的 planned 与 current 本来就相等，
+            # 标签比较会无条件通过。必须再确认**渠道仍是当时写进去的那个**。
             try:
-                labels = adapter.read_versions(
-                    str(event.get("project_id") or ""),
-                    str(event.get("release_id") or ""),
-                    hints,
-                )
+                if field == CHANNEL_FIELD:
+                    state = adapter.read_release(
+                        str(event.get("project_id") or ""),
+                        str(event.get("release_id") or ""),
+                    )
+                    written = str(
+                        (event.get("payload") or {}).get(CHANNEL_FIELD) or ""
+                    )
+                    if (
+                        state is None
+                        or state.channel != written
+                        or state.tags != frozenset(planned)
+                    ):
+                        skip(
+                            "undo.skip_changed",
+                            platform,
+                            event,
+                            why="changed_since_write",
+                        )
+                        continue
+                else:
+                    labels = adapter.read_versions(
+                        str(event.get("project_id") or ""),
+                        str(event.get("release_id") or ""),
+                        hints,
+                    )
+                    if labels is None or labels != frozenset(planned):
+                        skip(
+                            "undo.skip_changed",
+                            platform,
+                            event,
+                            why="changed_since_write",
+                        )
+                        continue
             except Exception as exc:
                 skip(
                     "undo.skip_payload",
@@ -982,11 +1281,8 @@ def _undo(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
                     error=_describe_error(exc),
                 )
                 continue
-            if labels is None or labels != frozenset(planned):
-                skip("undo.skip_changed", platform, event, why="changed_since_write")
-                continue
         record(platform, event)
-        plans.append(_UndoPlan(adapter, event, restore, expected, hints))
+        plans.append(_UndoPlan(adapter, event, restore, expected, hints, field))
 
     if not plans:
         print(t("undo.nothing_selected"))
@@ -1014,10 +1310,25 @@ def _undo(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
     for plan in plans:
         per_platform[plan.adapter.title] = per_platform.get(plan.adapter.title, 0) + 1
     counts = join([f"{title} {count}" for title, count in per_platform.items()], "phrase")
-    print(t("undo.notice", counts=counts))
+    # 一份日志通常只来自一种操作；只有改发布类型的日志用另一套措辞，免得说“还原
+    # 标签”而实际还原的是渠道。
+    channel_only = all(plan.field == CHANNEL_FIELD for plan in plans)
+    if channel_only:
+        report.operation = CHANNEL_FIELD
+    print(
+        t(
+            "undo.notice_channel" if channel_only else "undo.notice",
+            counts=counts,
+        )
+    )
     if not args.yes:
         try:
-            answer = input(t("undo.question", total=len(plans)))
+            answer = input(
+                t(
+                    "undo.question_channel" if channel_only else "undo.question",
+                    total=len(plans),
+                )
+            )
         except (EOFError, KeyboardInterrupt):
             print("\n" + t("confirm.cancelled"))
             audit.event("cancelled", mode="undo")
@@ -1060,24 +1371,34 @@ def _run(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
     if args.undo:
         return _undo(args, audit, report)
 
-    targets = _parse_targets(args.target)
-    if not targets:
-        print(t("error.empty_target"), file=sys.stderr)
-        report.warn(t("error.empty_target"))
-        return 2
+    promote = bool(args.set_version_type)
     sources = frozenset(split_values(args.source))
     if not sources:
         print(t("error.empty_source"), file=sys.stderr)
         report.warn(t("error.empty_source"))
         return 2
 
-    args.targets = tuple(targets)
-    report.targets = list(args.targets)
+    # 改发布类型模式没有“要补的版本”，所以完全不解析 target，也不做平台版本表
+    # 预校验——那一步是为了防“平台不认识这个标签”，而这里不写标签。
+    if promote:
+        targets: tuple[str, ...] = ()
+    else:
+        targets = tuple(_parse_targets(args.target))
+        if not targets:
+            print(t("error.empty_target"), file=sys.stderr)
+            report.warn(t("error.empty_target"))
+            return 2
+
+    args.targets = targets
+    report.operation = CHANNEL_FIELD if promote else TAG_FIELD
+    report.channel = args.set_version_type or ""
+    report.targets = list(targets)
     report.sources = sorted(sources)
     query = Query(
-        targets=args.targets,
+        targets=targets,
         sources=sources,
         version_types=args.version_types,
+        target_channel=args.set_version_type,
     )
     selection = Selection(
         include=parse_specs(args.project, available()),
@@ -1099,6 +1420,8 @@ def _run(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
     audit.event(
         "session_start",
         mode="dry-run" if args.dry_run else "apply",
+        operation=report.operation,
+        channel=report.channel or None,
         platforms=_selection(args),
         targets=list(args.targets),
         sources=sorted(sources),
@@ -1123,37 +1446,43 @@ def _run(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
         accounts={adapter.key: getattr(adapter, "account", "") for adapter in adapters},
     )
 
-    resolved = []
-    for adapter in adapters:
-        known, missing = _resolve_targets(adapter, args.targets, audit, report)
-        adapter.targets = list(known)
-        resolved.append((adapter, known, missing))
+    if promote:
+        adapters = _channel_capable(adapters, audit, report)
+        if not adapters:
+            report.warn(t("error.no_channel_platform"))
+            print(t("error.no_channel_platform"), file=sys.stderr)
+            audit.event("result", candidates=0, error="no_channel_platform")
+            return 1
+        entries = [(adapter, ()) for adapter in adapters]
+    else:
+        resolved = []
+        for adapter in adapters:
+            known, missing = _resolve_targets(adapter, args.targets, audit, report)
+            adapter.targets = list(known)
+            resolved.append((adapter, known, missing))
 
-    audit.event(
-        "targets_resolved",
-        platforms={
-            adapter.key: {"available": list(known), "missing": list(missing)}
-            for adapter, known, missing in resolved
-        },
-    )
-
-    if not any(known for _, known, _ in resolved):
-        print(
-            t("error.target_missing_everywhere", versions=join(args.targets)),
-            file=sys.stderr,
+        audit.event(
+            "targets_resolved",
+            platforms={
+                adapter.key: {"available": list(known), "missing": list(missing)}
+                for adapter, known, missing in resolved
+            },
         )
-        report.warn(t("error.target_missing_everywhere", versions=join(args.targets)))
-        audit.event("result", candidates=0, error="no_target_version")
-        return 1
+
+        if not any(known for _, known, _ in resolved):
+            print(
+                t("error.target_missing_everywhere", versions=join(args.targets)),
+                file=sys.stderr,
+            )
+            report.warn(
+                t("error.target_missing_everywhere", versions=join(args.targets))
+            )
+            audit.event("result", candidates=0, error="no_target_version")
+            return 1
+        entries = [(adapter, known) for adapter, known, _ in resolved]
 
     try:
-        plans = _collect(
-            [(adapter, known) for adapter, known, _ in resolved],
-            query,
-            audit,
-            report,
-            selection,
-        )
+        plans = _collect(entries, query, audit, report, selection)
     except UsageError as exc:
         # 筛选条件没匹配到任何项目：还没扫候选、更没写任何东西，按用法错误收场。
         audit.event("result", candidates=0, error=str(exc))
@@ -1177,12 +1506,15 @@ def _run(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
             audit.event("truncated", limit=args.limit, dropped=dropped)
     _log_plan(plans, audit)
 
-    effective = tuple(
-        target
-        for target in args.targets
-        if any(target in known for _, known, _ in resolved)
-    )
-    total = _display(plans, effective)
+    if promote:
+        total = _display_promote(plans, str(args.set_version_type), sources)
+    else:
+        effective = tuple(
+            target
+            for target in args.targets
+            if any(target in known for _, known, _ in resolved)
+        )
+        total = _display(plans, effective)
     if total == 0:
         audit.event("result", candidates=0)
         return 0
@@ -1200,10 +1532,25 @@ def _run(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
         ],
         "phrase",
     )
-    print(t("confirm.notice", counts=counts))
+    print(
+        t(
+            "confirm.notice_channel" if promote else "confirm.notice",
+            counts=counts,
+        )
+    )
     if not args.yes:
         try:
-            answer = input(t("confirm.question", versions=join(args.targets)))
+            question = (
+                t(
+                    "confirm.question_channel",
+                    total=total,
+                    sources=join(sorted(sources)),
+                    target=args.set_version_type,
+                )
+                if promote
+                else t("confirm.question", versions=join(args.targets))
+            )
+            answer = input(question)
         except (EOFError, KeyboardInterrupt):
             print("\n" + t("confirm.cancelled"))
             audit.event("cancelled")

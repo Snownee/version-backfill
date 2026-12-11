@@ -75,6 +75,17 @@ class ValidateArgsTests(unittest.TestCase):
     def test_default_is_accepted(self) -> None:
         CurseForgePlatform.validate_args(make_args())
 
+    def test_environment_is_rejected_in_promote_mode(self) -> None:
+        # 改发布类型时 environment 原样带回，策略参数没有意义；不能装作它生效了。
+        with self.assertRaises(UsageError) as caught:
+            CurseForgePlatform.validate_args(
+                make_args(set_version_type="release", curseforge_environment="client")
+            )
+        self.assertIn("--curseforge-environment", str(caught.exception))
+
+    def test_auto_environment_is_accepted_in_promote_mode(self) -> None:
+        CurseForgePlatform.validate_args(make_args(set_version_type="release"))
+
     def test_unreadable_token_file_is_a_usage_error(self) -> None:
         with self.assertRaises(UsageError) as caught:
             CurseForgePlatform.validate_args(
@@ -502,6 +513,228 @@ class ApplyTests(unittest.TestCase):
         ):
             with self.assertRaises(ApiError):
                 adapter.apply(_candidate())
+
+
+CHANNEL_ROWS = [
+    {
+        "id": 11,
+        "displayName": "0.1 Forge",
+        "status": 4,
+        "releaseType": 2,
+        "dateCreated": "2026-01-01T00:00:00Z",
+        "gameVersions": [
+            {"ID": 10, "Label": "1.19.2"},
+            {"ID": 20, "Label": "Forge"},
+        ],
+    },
+    {
+        "id": 12,
+        "displayName": "0.2 Forge",
+        "status": 4,
+        "releaseType": 2,
+        "dateCreated": "2026-02-01T00:00:00Z",
+        "gameVersions": [
+            {"ID": 10, "Label": "1.19.2"},
+            {"ID": 20, "Label": "Forge"},
+        ],
+    },
+    {
+        "id": 13,
+        "displayName": "0.2 Fabric",
+        "status": 4,
+        "releaseType": 2,
+        "dateCreated": "2026-02-02T00:00:00Z",
+        "gameVersions": [
+            {"ID": 10, "Label": "1.19.2"},
+            {"ID": 21, "Label": "Fabric"},
+        ],
+    },
+]
+
+
+def _channel_query():
+    return make_query(
+        sources=frozenset({"1.19.2"}),
+        version_types=frozenset({"beta"}),
+        target_channel="release",
+    )
+
+
+class ChannelCandidatesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.adapter = _adapter()
+
+    def _found(self, rows=None):
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json",
+            return_value=list(rows or CHANNEL_ROWS),
+        ):
+            return self.adapter.channel_candidates(PROJECT, _channel_query())
+
+    def test_newest_per_loader(self) -> None:
+        found, scan = self._found()
+        self.assertEqual(sorted(item.release.id for item in found), ["12", "13"])
+        self.assertEqual(scan.streams["1.19.2"]["forge"]["published"], 2)
+
+    def test_payload_and_snapshot_come_from_the_same_row(self) -> None:
+        found, _ = self._found()
+        candidate = next(item for item in found if item.release.id == "12")
+        self.assertEqual(dict(candidate.payload), {"version_type": "release"})
+        # 整表回写要原样带回标签 ID（含 loader），不能重新推导。
+        self.assertEqual(candidate.revert["gameVersions"], [10, 20])
+        self.assertEqual(candidate.revert["version_type"], "beta")
+        self.assertEqual(
+            candidate.latest_for, (("1.19.2", "forge"),)
+        )
+
+    def test_a_release_can_win_several_versions(self) -> None:
+        rows = [dict(CHANNEL_ROWS[2], gameVersions=[
+            {"ID": 10, "Label": "1.19.2"},
+            {"ID": 11, "Label": "1.19.3"},
+            {"ID": 21, "Label": "Fabric"},
+        ])]
+        query = make_query(
+            sources=frozenset({"1.19.2", "1.19.3"}),
+            version_types=frozenset({"beta"}),
+            target_channel="release",
+        )
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json",
+            return_value=rows,
+        ):
+            found, _ = self.adapter.channel_candidates(PROJECT, query)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(
+            found[0].latest_for,
+            (("1.19.2", "fabric"), ("1.19.3", "fabric")),
+        )
+
+
+class ChannelWriteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.adapter = _adapter()
+
+    def test_sends_the_tag_ids_back_verbatim(self) -> None:
+        with mock.patch(
+            "version_backfill.platforms.curseforge.post_multipart"
+        ) as patched:
+            self.adapter.write_channel("4242", "12", "release", (10, 20))
+        url, field, metadata = patched.call_args.args
+        self.assertTrue(url.endswith("/api/projects/4242/update-file"))
+        self.assertEqual(field, "metadata")
+        self.assertEqual(
+            metadata,
+            {"fileID": 12, "releaseType": 1, "gameVersions": [10, 20]},
+        )
+
+    def test_refuses_to_write_without_a_tag_snapshot(self) -> None:
+        # 没有快照就整表回写会把标签清空；宁可不写。
+        with self.assertRaises(PlatformError):
+            self.adapter.write_channel("4242", "12", "release", ())
+
+    def test_read_release_returns_ids_and_labels(self) -> None:
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json",
+            return_value=list(CHANNEL_ROWS),
+        ):
+            state = self.adapter.read_release("4242", "12")
+        self.assertEqual(state.channel, "beta")
+        self.assertEqual(state.tag_ids, (10, 20))
+
+
+def _channel_candidate() -> Candidate:
+    return Candidate(
+        project=PROJECT,
+        release=Release(
+            platform="curseforge",
+            project_id=PROJECT.id,
+            id="12",
+            label="0.2 Forge",
+            status="Approved",
+            current=("1.19.2", "Forge"),
+            channel="beta",
+        ),
+        planned=("1.19.2", "Forge"),
+        payload={"version_type": "release"},
+        revert={"version_type": "beta", "gameVersions": [10, 20]},
+        field="version_type",
+        latest_for=(("1.19.2", "forge"),),
+    )
+
+
+class ChannelVerifyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.adapter = _adapter()
+
+    def _verify(self, rows):
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json", return_value=rows
+        ):
+            return self.adapter.verify_channel(_channel_candidate())
+
+    def test_true_when_channel_changed_and_ids_are_identical(self) -> None:
+        rows = [dict(CHANNEL_ROWS[1], releaseType=1)]
+        self.assertTrue(self._verify(rows))
+
+    def test_false_when_the_tag_list_changed(self) -> None:
+        rows = [
+            dict(
+                CHANNEL_ROWS[1],
+                releaseType=1,
+                gameVersions=[
+                    {"ID": 10, "Label": "1.19.2"},
+                    {"ID": 11, "Label": "1.19.3"},
+                    {"ID": 20, "Label": "Forge"},
+                ],
+            )
+        ]
+        self.assertFalse(self._verify(rows))
+
+    def test_false_when_an_environment_tag_disappeared(self) -> None:
+        rows = [dict(CHANNEL_ROWS[1], releaseType=1, gameVersions=[{"ID": 10, "Label": "1.19.2"}])]
+        self.assertFalse(self._verify(rows))
+
+
+class ChannelPreflightTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.adapter = _adapter()
+
+    def test_none_while_still_the_newest(self) -> None:
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json",
+            return_value=list(CHANNEL_ROWS),
+        ):
+            self.assertIsNone(self.adapter.preflight(_channel_candidate()))
+
+    def test_a_newer_publish_invalidates_the_pick(self) -> None:
+        newer = dict(CHANNEL_ROWS[1], id=14, dateCreated="2026-03-01T00:00:00Z")
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json",
+            return_value=list(CHANNEL_ROWS) + [newer],
+        ):
+            self.assertEqual(
+                self.adapter.preflight(_channel_candidate()), "no_longer_latest"
+            )
+
+    def test_changed_tags_invalidate_the_pick(self) -> None:
+        rows = [
+            dict(
+                CHANNEL_ROWS[1],
+                gameVersions=[
+                    {"ID": 10, "Label": "1.19.2"},
+                    {"ID": 11, "Label": "1.19.3"},
+                    {"ID": 20, "Label": "Forge"},
+                ],
+            )
+            for item in CHANNEL_ROWS
+            if item["id"] == 12
+        ]
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json", return_value=rows
+        ):
+            self.assertEqual(
+                self.adapter.preflight(_channel_candidate()), "changed_since_scan"
+            )
 
 
 if __name__ == "__main__":

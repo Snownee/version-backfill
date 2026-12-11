@@ -6,6 +6,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Mapping
 
+#: Candidate.field 的两个取值：补游戏版本标签，或改发布类型（渠道）。
+#:
+#: 用常量而不是散落的字符串：``--undo``、读回校验和 --json 都靠这个字段分派，拼错一次
+#: 就会走到另一条写入路径上。
+TAG_FIELD = "game_versions"
+CHANNEL_FIELD = "version_type"
+
 
 @dataclass(frozen=True)
 class Project:
@@ -33,6 +40,14 @@ class Release:
     label: str
     status: str
     current: tuple[str, ...]
+    #: 当前发布类型（release / beta / alpha）。改发布类型时它是“写入前的值”，
+    #: 也是 --undo 要还原的目标。
+    channel: str = ""
+    #: 归一化后的 loader 集合（见 ``util.normalize_loaders``）；选择“每个 loader 的
+    #: 最新发布”时用。
+    loaders: frozenset[str] = frozenset()
+    #: 发布时间；没有它就证明不了“最新”，不会被选为候选。
+    published: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -41,12 +56,29 @@ class Candidate:
 
     project: Project
     release: Release
+    #: ``field`` 为 ``game_versions`` 时是写入后的标签，为 ``version_type`` 时是当前标签
+    #: （不改标签，只用来读回校验）。
     planned: tuple[str, ...]
     payload: Mapping[str, Any]
     url: str = ""
     note: str = ""
     #: 把 release 还原到写入前状态的载荷（--undo 用）。空表示平台不记录。
+    #: 改发布类型时它同时是“写入前的标签快照”（CurseForge 整表回写要原样带回）。
     revert: Mapping[str, Any] = field(default_factory=dict)
+    #: 这条改动作用在哪个字段上：``TAG_FIELD`` 或 ``CHANNEL_FIELD``。
+    field: str = TAG_FIELD
+    #: 改发布类型时：这个发布是哪些 ``(游戏版本, loader)`` 的最新。
+    latest_for: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class ChannelState:
+    """一个发布当前的渠道与标签，读回校验用。"""
+
+    channel: str
+    tags: frozenset[str]
+    #: 平台原生的标签 ID（CurseForge 才有）；比较它比比较名字更严格。
+    tag_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -61,3 +93,5 @@ class Query:
     sources: frozenset[str]
     #: 只处理这些发布类型（release / beta / alpha）；None 表示不过滤。
     version_types: frozenset[str] | None = None
+    #: 改发布类型模式下的目标渠道；None 表示这是普通的补标签模式。
+    target_channel: str | None = None

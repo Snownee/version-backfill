@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ._version import __version__
+from .models import TAG_FIELD
 
 #: 写入结果里算作“成功”/“失败”的取值；其余（planned/pending/skipped）单独计数。
 SUCCESS_RESULTS = frozenset({"success", "submitted"})
@@ -42,6 +43,10 @@ class ReleaseReport:
     verified: bool | None = None
     error: str = ""
     reason: str = ""
+    #: 这条改动作用的字段；``from``/``to`` 描述的是这个字段的新旧值。
+    field: str = TAG_FIELD
+    #: 改发布类型时：这个发布是哪些 (游戏版本, loader) 的最新。
+    latest_for: tuple[tuple[str, str], ...] = ()
 
     def effective_result(self, dry_run: bool) -> str:
         if dry_run and self.result == "pending":
@@ -55,8 +60,13 @@ class ReleaseReport:
             "release_id": self.release_id,
             "release": self.release,
             "url": self.url or None,
+            "field": self.field,
             "from": list(self.before),
             "to": list(self.after),
+            "latest_for": [
+                {"game_version": version, "loader": loader}
+                for version, loader in self.latest_for
+            ],
             "result": self.effective_result(dry_run),
             "verified": self.verified,
             "error": self.error or None,
@@ -74,6 +84,8 @@ class PlatformReport:
     status: str = "pending"  # pending | ready | skipped | unavailable
     targets_available: list[str] = field(default_factory=list)
     targets_missing: list[str] = field(default_factory=list)
+    #: 改发布类型模式的扫描明细：version -> loader -> 计数。
+    scan: dict[str, dict[str, dict[str, int]]] | None = None
     releases: list[ReleaseReport] = field(default_factory=list)
 
     def counts(self, dry_run: bool) -> dict[str, int]:
@@ -106,6 +118,7 @@ class PlatformReport:
                 "available": list(self.targets_available),
                 "missing": list(self.targets_missing),
             },
+            "scan": self.scan or None,
             "counts": self.counts(dry_run),
             "releases": [item.as_dict(dry_run) for item in self.releases],
         }
@@ -116,6 +129,10 @@ class Report:
     """一次运行的全部结果。"""
 
     mode: str = "apply"  # apply | undo
+    #: 本次运行改的是哪个字段：补标签（game_versions）还是发布类型（version_type）。
+    operation: str = TAG_FIELD
+    #: 改发布类型模式下的目标渠道；补标签模式为空。
+    channel: str = ""
     dry_run: bool = False
     version: str = __version__
     log_path: str = ""
@@ -178,6 +195,8 @@ class Report:
         return {
             "version": self.version,
             "mode": self.mode,
+            "operation": self.operation,
+            "channel": self.channel or None,
             "dry_run": self.dry_run,
             "ok": exit_code == 0,
             "exit_code": exit_code,

@@ -266,5 +266,112 @@ class UndoCommandTests(unittest.TestCase):
         self.assertEqual(MemoryAdapter.writes, [])
 
 
+    def _channel_log(self, written: str = "release", revert: str = "beta") -> str:
+        return self._log(
+            [
+                {"time": "t", "event": "session_start", "mode": "apply"},
+                {
+                    "time": "t",
+                    "event": "candidate",
+                    "platform": "memory",
+                    "project_id": "p1",
+                    "project": "Demo",
+                    "release_id": "r1",
+                    "release": "1.0",
+                    "status": "listed",
+                    "current": ["1.19.2"],
+                    "planned": ["1.19.2"],
+                    "payload": {"version_type": written},
+                    "revert": {"version_type": revert},
+                    "field": "version_type",
+                    "latest_for": [["1.19.2", "fabric"]],
+                    "url": "https://example.test/p1/r1",
+                },
+                {"time": "t", "event": "apply_start", "platform": "memory", "release_id": "r1"},
+                {
+                    "time": "t",
+                    "event": "apply_result",
+                    "platform": "memory",
+                    "release_id": "r1",
+                    "result": "success",
+                },
+                {"time": "t", "event": "session_end", "exit_code": 0},
+            ]
+        )
+
+    def test_restores_the_release_type(self) -> None:
+        MemoryAdapter.server = {("p1", "r1"): ["1.19.2"]}
+        MemoryAdapter.channels = {("p1", "r1"): "release"}
+        path = self._channel_log()
+        code, out, err = self._run(
+            ["--undo", path, "--platform", "memory", "--yes", "--no-log", "--lang", "en"]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            MemoryAdapter.writes, [("p1", "r1", {"version_type": "beta"})]
+        )
+        self.assertEqual(MemoryAdapter.channels[("p1", "r1")], "beta")
+        # 标签一位没动。
+        self.assertEqual(MemoryAdapter.server[("p1", "r1")], ["1.19.2"])
+        self.assertIn("release type", out)
+
+    def test_channel_undo_json_describes_the_restore(self) -> None:
+        MemoryAdapter.server = {("p1", "r1"): ["1.19.2"]}
+        MemoryAdapter.channels = {("p1", "r1"): "release"}
+        path = self._channel_log()
+        code, stdout, err = self._run(
+            [
+                "--undo",
+                path,
+                "--platform",
+                "memory",
+                "--yes",
+                "--json",
+                "--no-log",
+                "--lang",
+                "en",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        document = json.loads(stdout)
+        self.assertEqual(document["operation"], "version_type")
+        release = document["platforms"][0]["releases"][0]
+        self.assertEqual(release["field"], "version_type")
+        self.assertEqual(release["from"], ["release"])
+        self.assertEqual(release["to"], ["beta"])
+
+    def test_channel_undo_skips_when_the_type_was_changed_again(self) -> None:
+        # 有人在我们之后又改过渠道：直接还原会盖掉他的改动。
+        MemoryAdapter.server = {("p1", "r1"): ["1.19.2"]}
+        MemoryAdapter.channels = {("p1", "r1"): "alpha"}
+        path = self._channel_log()
+        code, _, err = self._run(
+            ["--undo", path, "--platform", "memory", "--yes", "--no-log", "--lang", "en"]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(MemoryAdapter.writes, [])
+        self.assertIn("changed after the original write", err)
+
+    def test_channel_undo_dry_run_shows_the_restore(self) -> None:
+        MemoryAdapter.server = {("p1", "r1"): ["1.19.2"]}
+        MemoryAdapter.channels = {("p1", "r1"): "release"}
+        path = self._channel_log()
+        code, out, _ = self._run(
+            [
+                "--undo",
+                path,
+                "--platform",
+                "memory",
+                "--dry-run",
+                "--no-log",
+                "--lang",
+                "en",
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(MemoryAdapter.writes, [])
+        self.assertIn("restore to: beta", out)
+
+
 if __name__ == "__main__":
     unittest.main()

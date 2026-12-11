@@ -10,6 +10,11 @@
   跨平台通用的目标/源版本；
 * 提供两个写入原语 ``write_versions`` / ``read_versions``，apply、读回校验和
   ``--undo`` 都搭在它们之上。
+
+改发布类型（beta → release）是第二类修改，原语是 ``write_channel`` /
+``read_release``：它必须**只**改发布类型，把游戏版本标签原样留下。两个平台能做到的
+粒度不同——Modrinth 的部分 PATCH 天然满足，CurseForge 只能整表回写——所以这层差异
+必须留在适配器里，共享层只认“改前快照 + 读回等值”。
 """
 
 from __future__ import annotations
@@ -19,7 +24,8 @@ from abc import ABC, abstractmethod
 from typing import Any, Iterable, Mapping
 
 from ..i18n import t
-from ..models import Candidate, Project, Query
+from ..models import CHANNEL_FIELD, Candidate, ChannelState, Project, Query
+from ..promotion import Entry, Scan, still_latest
 from ..util import parse_types
 
 
@@ -35,6 +41,9 @@ class PlatformAdapter(ABC):
     key: str = ""
     title: str = ""
 
+    #: 是否支持改发布类型。不支持时命令要明确报错，而不是静默地什么都不做。
+    supports_channels: bool = False
+
     #: 读回校验的重试次数与间隔。有的平台索引有延迟（CurseForge 要等几秒），
     #: Modrinth 写完后立刻可读，保持 1 次即可。
     verify_attempts: int = 1
@@ -47,6 +56,8 @@ class PlatformAdapter(ABC):
         self.types = parse_types(getattr(args, "types", None))
         # 本次任务中该平台实际要处理的版本；默认取命令行传入的全部目标。
         self.targets: list[str] = list(getattr(args, "targets", ()) or ())
+        #: 写前复查已经刷新过发布列表的项目；每个项目只重读一次。
+        self._preflight_refreshed: set[str] = set()
 
     @classmethod
     def add_arguments(cls, parser) -> None:
@@ -91,12 +102,64 @@ class PlatformAdapter(ABC):
     def request_summary(self, candidate: Candidate) -> str:
         """dry-run 预览里这一条会发出的请求（例如 ``PATCH /version/{id}``）。"""
 
+    # -- 改发布类型（渠道）--------------------------------------------------
+    #
+    # 这些原语默认不可用：只有声明了 ``supports_channels`` 的适配器才实现它们。
+
+    def channel_candidates(
+        self, project: Project, query: Query
+    ) -> tuple[list[Candidate], Scan]:
+        """找出该项目里需要升级发布类型的候选（按 (版本, loader) 取最新）。
+
+        返回 ``(候选, 扫描明细)``：明细里有跳过原因计数，命令行要把它汇总起来，否则
+        “扫了 40 个项目却 0 条候选”没法解释。
+        """
+        return [], Scan()
+
+    def channel_entries(self, project: Project, refresh: bool = False) -> list[Entry]:
+        """读出一个项目的全部发布，供选最新和写入前复查使用。
+
+        ``refresh=True`` 表示这次要的是线上最新状态（写入前复查用），不能拿缓存。
+        """
+        raise PlatformError(t("error.no_channel_support", title=self.title))
+
+    def write_channel(
+        self,
+        project_id: str,
+        release_id: str,
+        channel: str,
+        tag_ids: Iterable[int] = (),
+    ) -> None:
+        """只改发布类型，游戏版本标签必须原样不动。
+
+        ``tag_ids`` 是写入前读到的标签快照：能整表回写的平台（CurseForge）必须原样
+        带回，做不到的平台（Modrinth 部分 PATCH）忽略它。
+        """
+        raise PlatformError(t("error.no_channel_support", title=self.title))
+
+    def read_release(self, project_id: str, release_id: str) -> ChannelState | None:
+        """读回一个发布的渠道与标签；查不到返回 None。"""
+        return None
+
+    def channel_request_summary(self, candidate: Candidate) -> str:
+        return f"PATCH /release/{candidate.release.id}"
+
     def apply(self, candidate: Candidate) -> None:
         """执行修改。"""
+        if candidate.field == CHANNEL_FIELD:
+            self.write_channel(
+                candidate.project.id,
+                candidate.release.id,
+                str(candidate.payload.get(CHANNEL_FIELD) or ""),
+                tuple(candidate.revert.get("gameVersions") or ()),
+            )
+            return
         self.write_versions(candidate.project.id, candidate.release.id, candidate.payload)
 
     def verify(self, candidate: Candidate) -> bool:
         """读回校验修改是否生效。"""
+        if candidate.field == CHANNEL_FIELD:
+            return self.verify_channel(candidate)
         return self.matches(candidate.project.id, candidate.release.id, candidate.planned)
 
     def matches(
@@ -117,6 +180,48 @@ class PlatformAdapter(ABC):
             project_id, release_id, hint_ids, lambda labels: wanted <= labels
         )
 
+    def verify_channel(self, candidate: Candidate) -> bool:
+        """改发布类型的读回校验：渠道是目标值，**并且**标签与写入前完全一致。
+
+        这里不能用“包含”语义：改渠道时的 ``planned`` 就是 ``current``，子集检查会
+        无条件通过，等于没校验。标签必须**相等**——那正是“不修改 Minecraft 版本”
+        这条承诺的验收标准。
+        """
+        channel = str(candidate.payload.get(CHANNEL_FIELD) or "")
+        wanted = frozenset(candidate.release.current)
+        wanted_ids = tuple(candidate.revert.get("gameVersions") or ())
+
+        def predicate(state: ChannelState) -> bool:
+            if state.channel != channel or state.tags != wanted:
+                return False
+            if wanted_ids and state.tag_ids:
+                return tuple(state.tag_ids) == wanted_ids
+            return True
+
+        return self._poll_channel(candidate.project.id, candidate.release.id, predicate)
+
+    def preflight(self, candidate: Candidate) -> str | None:
+        """写入前的复查；返回要跳过的原因，None 表示可以写。
+
+        扫描和写入之间可能有人发了新文件、改了标签。Contract：每个项目**第一次**复查
+        必须重新读线上状态，之后的候选复用那一次的结果——不能命中扫描缓存，否则这道
+        闸门形同虚设；也不能每个候选各读一遍，那会把一次写入放大成 N 次分页请求。
+        """
+        if candidate.field != CHANNEL_FIELD or not candidate.latest_for:
+            return None
+        project_id = candidate.project.id
+        entries = self.channel_entries(
+            candidate.project, refresh=project_id not in self._preflight_refreshed
+        )
+        self._preflight_refreshed.add(project_id)
+        return still_latest(
+            entries,
+            candidate.latest_for,
+            candidate.release.id,
+            candidate.release.current,
+            tuple(candidate.revert.get("gameVersions") or ()),
+        )
+
     def restored(
         self,
         project_id: str,
@@ -133,6 +238,36 @@ class PlatformAdapter(ABC):
             project_id, release_id, hint_ids, lambda labels: labels == wanted
         )
 
+    def restored_channel(
+        self,
+        project_id: str,
+        release_id: str,
+        expected_channel: str,
+        expected_tags: Iterable[str],
+        hint_ids: Iterable[int] = (),
+    ) -> bool:
+        """还原改发布类型的那次写入：渠道回到旧值，标签保持不变。"""
+        wanted = frozenset(expected_tags)
+        return self._poll_channel(
+            project_id,
+            release_id,
+            lambda state: state.channel == expected_channel and state.tags == wanted,
+        )
+
+    def apply_restore(
+        self, project_id: str, release_id: str, field: str, restore: Mapping[str, Any]
+    ) -> None:
+        """``--undo`` 发送一次还原；按记录里的字段分派到对应原语。"""
+        if field == CHANNEL_FIELD:
+            self.write_channel(
+                project_id,
+                release_id,
+                str(restore.get(CHANNEL_FIELD) or ""),
+                tuple(restore.get("gameVersions") or ()),
+            )
+            return
+        self.write_versions(project_id, release_id, restore)
+
     def _poll(
         self,
         project_id: str,
@@ -144,6 +279,16 @@ class PlatformAdapter(ABC):
         for attempt in range(max(1, self.verify_attempts)):
             labels = self.read_versions(project_id, release_id, hint_ids)
             if labels is not None and predicate(labels):
+                return True
+            if attempt + 1 < self.verify_attempts:
+                time.sleep(self.verify_delay)
+        return False
+
+    def _poll_channel(self, project_id: str, release_id: str, predicate) -> bool:
+        """``_poll`` 的渠道版本：读回的是 (渠道, 标签) 而不是标签集合。"""
+        for attempt in range(max(1, self.verify_attempts)):
+            state = self.read_release(project_id, release_id)
+            if state is not None and predicate(state):
                 return True
             if attempt + 1 < self.verify_attempts:
                 time.sleep(self.verify_delay)

@@ -360,5 +360,241 @@ class ApplyTests(unittest.TestCase):
                 adapter.apply(_candidate())
 
 
+CHANNEL_VERSIONS = [
+    {
+        "id": "forge-old",
+        "version_number": "0.1",
+        "status": "listed",
+        "version_type": "beta",
+        "game_versions": ["1.19.2"],
+        "loaders": ["forge"],
+        "date_published": "2026-01-01T00:00:00Z",
+    },
+    {
+        "id": "forge-new",
+        "version_number": "0.2",
+        "status": "listed",
+        "version_type": "beta",
+        "game_versions": ["1.19.2"],
+        "loaders": ["forge"],
+        "date_published": "2026-02-01T00:00:00Z",
+    },
+    {
+        "id": "fabric-new",
+        "version_number": "0.2",
+        "status": "listed",
+        "version_type": "beta",
+        "game_versions": ["1.19.2"],
+        "loaders": ["fabric"],
+        "date_published": "2026-02-02T00:00:00Z",
+    },
+    {
+        "id": "neoforge-new",
+        "version_number": "0.3",
+        "status": "listed",
+        "version_type": "beta",
+        "game_versions": ["1.19.2"],
+        "loaders": ["neoforge"],
+        "date_published": "2026-03-01T00:00:00Z",
+    },
+]
+
+
+def _channel_query():
+    return make_query(
+        sources=frozenset({"1.19.2"}),
+        version_types=frozenset({"beta"}),
+        target_channel="release",
+    )
+
+
+class ChannelCandidatesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.adapter = _adapter()
+
+    def _found(self, versions=None):
+        with mock.patch(
+            "version_backfill.platforms.modrinth.request_json",
+            return_value=list(versions or CHANNEL_VERSIONS),
+        ):
+            return self.adapter.channel_candidates(PROJECT, _channel_query())
+
+    def test_the_newest_of_each_loader_is_picked(self) -> None:
+        found, scan = self._found()
+        self.assertEqual(
+            sorted(item.release.id for item in found),
+            ["fabric-new", "forge-new", "neoforge-new"],
+        )
+        # 候选按 release_id 排序，保证同一份数据两次跑顺序一致。
+        self.assertEqual(scan.picks[0].entry.release_id, "fabric-new")
+
+    def test_loader_streams_are_never_merged(self) -> None:
+        found, _ = self._found()
+        by_id = {item.release.id: item for item in found}
+        # neoforge 更新，但 forge 流仍然选中 forge 自己的最新一个。
+        self.assertEqual(by_id["forge-new"].latest_for, (("1.19.2", "forge"),))
+        self.assertEqual(
+            by_id["neoforge-new"].latest_for, (("1.19.2", "neoforge"),)
+        )
+
+    def test_payload_carries_only_the_release_type(self) -> None:
+        found, _ = self._found()
+        candidate = next(item for item in found if item.release.id == "forge-new")
+        self.assertEqual(candidate.field, "version_type")
+        self.assertEqual(dict(candidate.payload), {"version_type": "release"})
+        self.assertEqual(dict(candidate.revert), {"version_type": "beta"})
+        # planned 就是当前标签：读回校验要求它与写前完全相等。
+        self.assertEqual(candidate.planned, ("1.19.2",))
+        self.assertEqual(candidate.release.channel, "beta")
+
+    def test_a_release_supporting_two_loaders_wins_both(self) -> None:
+        versions = [
+            {
+                "id": "both",
+                "version_number": "1.0",
+                "status": "listed",
+                "version_type": "beta",
+                "game_versions": ["1.19.2"],
+                "loaders": ["forge", "fabric"],
+                "date_published": "2026-01-01T00:00:00Z",
+            }
+        ]
+        found, _ = self._found(versions)
+        self.assertEqual(len(found), 1)
+        # loader 按名字排序，所以 fabric 在前；顺序固定即可。
+        self.assertEqual(
+            found[0].latest_for,
+            (("1.19.2", "fabric"), ("1.19.2", "forge")),
+        )
+
+    def test_status_and_dates_come_from_the_version(self) -> None:
+        found, _ = self._found()
+        candidate = next(item for item in found if item.release.id == "forge-new")
+        self.assertEqual(
+            candidate.release.published,
+            datetime(2026, 2, 1, tzinfo=timezone.utc),
+        )
+        self.assertEqual(candidate.release.status, "listed")
+
+
+class ChannelWriteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.adapter = _adapter()
+
+    def test_patch_body_has_only_the_release_type(self) -> None:
+        with mock.patch(
+            "version_backfill.platforms.modrinth.request_json"
+        ) as patched:
+            self.adapter.write_channel("proj-1", "v1", "release", ())
+        self.assertEqual(patched.call_args.args[0], "PATCH")
+        self.assertTrue(patched.call_args.args[1].endswith("/version/v1"))
+        self.assertEqual(
+            patched.call_args.kwargs["payload"], {"version_type": "release"}
+        )
+
+    def test_read_release_returns_the_channel_and_tags(self) -> None:
+        with mock.patch(
+            "version_backfill.platforms.modrinth.request_json",
+            return_value={"version_type": "beta", "game_versions": ["1.19.2"]},
+        ):
+            state = self.adapter.read_release("proj-1", "v1")
+        self.assertEqual(state.channel, "beta")
+        self.assertEqual(state.tags, frozenset({"1.19.2"}))
+
+    def test_missing_release_is_none(self) -> None:
+        with mock.patch(
+            "version_backfill.platforms.modrinth.request_json", return_value=None
+        ):
+            self.assertIsNone(self.adapter.read_release("proj-1", "v1"))
+
+
+def _channel_candidate() -> Candidate:
+    return Candidate(
+        project=PROJECT,
+        release=Release(
+            platform="modrinth",
+            project_id=PROJECT.id,
+            id="forge-new",
+            label="0.2",
+            status="listed",
+            current=("1.19.2",),
+            channel="beta",
+        ),
+        planned=("1.19.2",),
+        payload={"version_type": "release"},
+        revert={"version_type": "beta"},
+        field="version_type",
+        latest_for=(("1.19.2", "forge"),),
+    )
+
+
+class ChannelVerifyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.adapter = _adapter()
+
+    def _verify(self, payload):
+        with mock.patch(
+            "version_backfill.platforms.modrinth.request_json", return_value=payload
+        ):
+            return self.adapter.verify_channel(_channel_candidate())
+
+    def test_true_when_channel_changed_and_tags_are_identical(self) -> None:
+        self.assertTrue(
+            self._verify({"version_type": "release", "game_versions": ["1.19.2"]})
+        )
+
+    def test_false_when_the_tags_changed(self) -> None:
+        # 标签从“1.19.2”变成别的：这正是“不修改 Minecraft 版本”承诺的破防点。
+        self.assertFalse(
+            self._verify(
+                {"version_type": "release", "game_versions": ["1.19.2", "1.19.3"]}
+            )
+        )
+        self.assertFalse(self._verify({"version_type": "release", "game_versions": []}))
+
+    def test_false_when_the_channel_did_not_change(self) -> None:
+        self.assertFalse(
+            self._verify({"version_type": "beta", "game_versions": ["1.19.2"]})
+        )
+
+
+class ChannelPreflightTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.adapter = _adapter()
+
+    def test_none_while_the_pick_still_holds(self) -> None:
+        with mock.patch(
+            "version_backfill.platforms.modrinth.request_json",
+            return_value=list(CHANNEL_VERSIONS),
+        ):
+            self.assertIsNone(self.adapter.preflight(_channel_candidate()))
+
+    def test_a_newer_publish_invalidates_the_pick(self) -> None:
+        newer = dict(
+            CHANNEL_VERSIONS[1],
+            id="forge-newer",
+            date_published="2026-02-03T00:00:00Z",
+        )
+        with mock.patch(
+            "version_backfill.platforms.modrinth.request_json",
+            return_value=list(CHANNEL_VERSIONS) + [newer],
+        ):
+            self.assertEqual(
+                self.adapter.preflight(_channel_candidate()), "no_longer_latest"
+            )
+
+    def test_changed_tags_invalidate_the_pick(self) -> None:
+        changed = dict(CHANNEL_VERSIONS[1], game_versions=["1.19.2", "1.19.3"])
+        rows = [item for item in CHANNEL_VERSIONS if item["id"] != "forge-new"] + [
+            changed
+        ]
+        with mock.patch(
+            "version_backfill.platforms.modrinth.request_json", return_value=rows
+        ):
+            self.assertEqual(
+                self.adapter.preflight(_channel_candidate()), "changed_since_scan"
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

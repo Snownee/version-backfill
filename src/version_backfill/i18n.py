@@ -130,6 +130,13 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "separated (default: all)",
         "zh": "只处理这些发布类型：release / beta / alpha，逗号分隔（默认全部）",
     },
+    "cli.arg.set_version_type": {
+        "en": "Change the release type instead of adding version tags: upgrade the "
+        "newest publish of every (game version, loader) from --version-types to this "
+        "type, without touching game version tags; --target is not allowed",
+        "zh": "不补版本标签，改为修改发布类型：把每个（游戏版本、loader）最新一次发布从 "
+        "--version-types 升级成这个类型，游戏版本标签原样不动；此时不能用 --target",
+    },
     "cli.arg.dry_run": {
         "en": "Only list the requests that would be sent",
         "zh": "只列出并打印将发送的请求",
@@ -264,6 +271,39 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "\n[dry-run] nothing was sent; these requests would be made:",
         "zh": "\n[dry-run] 未发送任何修改。实际执行时将发送：",
     },
+    # 改发布类型：候选、扫描明细
+    "display.promote_nothing": {
+        "en": "\nNothing needs upgrading.",
+        "zh": "\n没有需要升级的发布类型。",
+    },
+    "display.promote_summary": {
+        "en": "\n{total} release(s) for {sources} will be upgraded to {target}:",
+        "zh": "\n共 {total} 个版本/文件（{sources}）将升级为 {target}：",
+    },
+    "display.promote_candidate": {
+        "en": "     - {release}  [{status}]  {current} → {planned}{note}",
+        "zh": "     - {release}  [{status}]  {current} → {planned}{note}",
+    },
+    "display.scan_header": {
+        "en": "\n[{title}] latest publish per (game version, loader):",
+        "zh": "\n[{title}] 每个（游戏版本、loader）最新一次发布：",
+    },
+    "display.scan_line": {
+        "en": "  {version} · {loader}: {published} published → {candidates} candidate(s){details}",
+        "zh": "  {version} · {loader}：{published} 个发布 → 候选 {candidates}{details}",
+    },
+    "display.scan_detail": {
+        "en": "{count} {label}",
+        "zh": "{label} {count} 个",
+    },
+    "display.no_loader": {
+        "en": "no loader",
+        "zh": "无 loader",
+    },
+    "display.latest_for": {
+        "en": "latest for {list}",
+        "zh": "最新：{list}",
+    },
     # 写入与校验
     "apply.failed": {
         "en": "   failed: {error}",
@@ -281,6 +321,14 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "   submitted, but the target version is not visible on read-back "
         "(the index may lag; check again later)",
         "zh": "   已提交，但读回未看到目标版本（可能索引延迟，请稍后复查）",
+    },
+    "apply.success_channel": {
+        "en": "   succeeded: release type → {channel}",
+        "zh": "   成功：发布类型 → {channel}",
+    },
+    "apply.skipped_before_write": {
+        "en": "   skipped before writing: {reason}",
+        "zh": "   写入前跳过：{reason}",
     },
     "apply.done": {
         "en": "\nDone: {stats}",
@@ -354,6 +402,23 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "version that did not record one",
         "zh": "日志里没有 {release} 的还原载荷；写入它的版本还没有记录这个字段",
     },
+    "undo.line_channel": {
+        "en": "  {index}. {project} — {release}\n     now: {current}  →  restore to: {target}",
+        "zh": "  {index}. {project} — {release}\n     当前：{current}  →  还原为：{target}",
+    },
+    "undo.notice_channel": {
+        "en": "\nThis restores the release type recorded right before the original "
+        "write; game version tags are written back unchanged ({counts}).",
+        "zh": "\n将把发布类型还原成原始写入前记录的那个；游戏版本标签原样写回，不会改动（{counts}）。",
+    },
+    "undo.question_channel": {
+        "en": "Restore the release type of these {total} release(s)? [y/N] ",
+        "zh": "是否把这 {total} 个版本/文件还原为原来的发布类型？[y/N] ",
+    },
+    "undo.success_channel": {
+        "en": "   restored: release type → {channel}",
+        "zh": "   已还原：发布类型 → {channel}",
+    },
     # 参数错误
     "error.empty_target": {
         "en": "Error: --target cannot be empty.",
@@ -417,6 +482,59 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "unknown release type(s): {values}; use {kinds}.",
         "zh": "未知的发布类型：{values}；可用 {kinds}。",
     },
+    "error.promote_no_target": {
+        "en": "--set-version-type changes only the release type, so --target does not "
+        "apply; use --source to choose the game versions.",
+        "zh": "--set-version-type 只改发布类型，所以不能用 --target；用 --source 指定游戏版本。",
+    },
+    "error.promote_needs_source": {
+        "en": "--source is required with --set-version-type: it selects the game "
+        "versions whose newest publish may be upgraded.",
+        "zh": "--set-version-type 必须配合 --source：它决定哪些游戏版本的最新发布可以被升级。",
+    },
+    "error.promote_needs_channels": {
+        "en": "--version-types is required with --set-version-type: name the channel(s) "
+        "to upgrade from, for example beta.",
+        "zh": "--set-version-type 必须配合 --version-types：说明从哪种发布类型升级，例如 beta。",
+    },
+    "error.promote_direction": {
+        "en": "only upgrades are allowed: cannot change {source} to {target}; the "
+        "order is alpha < beta < release.",
+        "zh": "只允许升级：不能把 {source} 改成 {target}；顺序是 alpha < beta < release。",
+    },
+    "error.no_channel_support": {
+        "en": "[{title}] cannot change the release type.",
+        "zh": "[{title}] 不支持修改发布类型。",
+    },
+    "error.no_channel_platform": {
+        "en": "Error: none of the selected platforms can change the release type.",
+        "zh": "错误：本次选中的平台都不支持修改发布类型。",
+    },
+    "error.undo_exclusive": {
+        "en": "--undo cannot be combined with --target/--source/--set-version-type.",
+        "zh": "--undo 不能与 --target/--source/--set-version-type 一起使用。",
+    },
+    # 改发布类型时被跳过的原因（扫描阶段和写前复查阶段）
+    "promotion.skip.latest_already_target": {
+        "en": "already {target}",
+        "zh": "已是 {target}",
+    },
+    "promotion.skip.latest_other_channel": {
+        "en": "newest is another type",
+        "zh": "最新是其他类型",
+    },
+    "promotion.skip.undated": {
+        "en": "no publish date",
+        "zh": "没有发布时间",
+    },
+    "promotion.skip.no_longer_latest": {
+        "en": "a newer publish appeared",
+        "zh": "期间出现了更新的发布",
+    },
+    "promotion.skip.changed_since_scan": {
+        "en": "tags changed after the scan",
+        "zh": "扫描之后标签被改动过",
+    },
     "plan.truncated": {
         "en": "\nNote: --limit kept the first {kept} release(s); {dropped} were left "
         "untouched in this run.",
@@ -464,6 +582,16 @@ _MESSAGES: dict[str, dict[str, str]] = {
     "confirm.question": {
         "en": "Add {versions} support to the versions above? [y/N] ",
         "zh": "是否同意为上述版本补上 {versions} 支持？[y/N] ",
+    },
+    "confirm.notice_channel": {
+        "en": "\nOnly the release type changes: game version tags stay exactly as they "
+        "are, nothing is re-uploaded ({counts}).",
+        "zh": "\n只会修改发布类型，游戏版本标签原样不动，不会重新上传或改动文件（{counts}）。",
+    },
+    "confirm.question_channel": {
+        "en": "Upgrade the release type of these {total} release(s) ({sources}) to "
+        "{target}? [y/N] ",
+        "zh": "是否把这 {total} 个版本/文件的发布类型（{sources}）升级为 {target}？[y/N] ",
     },
     "confirm.cancelled": {
         "en": "Cancelled; nothing was changed.",
@@ -545,6 +673,16 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "--curseforge-environment to choose",
         "zh": "CurseForge 要求至少选择一个 environment（Client/Server）；"
         "可用 --curseforge-environment 指定",
+    },
+    "curseforge.error.no_tag_snapshot": {
+        "en": "no game-version snapshot for {release}; refusing to rewrite its tags",
+        "zh": "没有 {release} 的游戏版本快照；拒绝整表回写它的标签",
+    },
+    "curseforge.error.environment_promote": {
+        "en": "--curseforge-environment does not apply with --set-version-type: the "
+        "existing environment tags are sent back unchanged",
+        "zh": "--curseforge-environment 在 --set-version-type 下无效：原有的 environment "
+        "标签会原样带回",
     },
 }
 

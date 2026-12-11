@@ -10,8 +10,13 @@ missing the target version, shows exactly what would change, applies the change 
 confirmation, and reads it back to verify — every platform is a small adapter
 (Modrinth and CurseForge are built in).
 
-It only touches **version tags** on releases that already exist: nothing is re-uploaded,
-no files are modified, and no project metadata other than the version list is sent.
+It also changes **release types** (`beta` → `release`) for the newest publish of each
+game version, per loader, without touching the game version tags at all — see
+[Changing the release type](#changing-the-release-type-beta--release).
+
+It only touches **metadata on releases that already exist**: version tags, and optionally
+the release type. Nothing is re-uploaded, no files are modified, and no other project
+metadata is sent.
 
 > ⚠️ This tool writes to live project metadata. Always run `--dry-run` first, and read the
 > [Verification](#verification) and [Caveats](#caveats) sections before using `--yes`.
@@ -74,6 +79,9 @@ version-backfill --target 1.21.4 --source 1.21.3 --yes
 
 # 7. Changed your mind? Restore what an earlier run wrote (see "Undoing a run")
 version-backfill --undo logs/version_backfill/20261211-041714-68548.jsonl --dry-run
+
+# 8. Upgrade the release type of the newest beta per game version and loader
+version-backfill --source 1.19.2 --version-types beta --set-version-type release --dry-run
 ```
 
 A platform whose credentials are missing is skipped with a warning; the run fails only if
@@ -97,7 +105,8 @@ no platform is left. The default project type is `mod`; use `--types all` for ev
 | `--min-downloads N` | Only handle projects with at least N downloads (the platform's project total) |
 | `--updated-since WHEN` | Only handle projects active at or after WHEN: `7d` / `2w` / `3mo` / `1y`, `2026-06-30`, or an ISO timestamp |
 | `--updated-until WHEN` | Only handle projects active at or before WHEN (same formats); combine with `--updated-since` for a range |
-| `--version-types` | Only handle releases of these channels: `release` / `beta` / `alpha` (default: all) |
+| `--version-types` | Only handle releases of these channels: `release` / `beta` / `alpha` (default: all); with `--set-version-type` it names the channel(s) to upgrade **from** |
+| `--set-version-type TYPE` | Change the release type instead of adding version tags: upgrade the newest publish of every (game version, loader) to `release` / `beta` / `alpha`, leaving the game version tags untouched; `--target` is not allowed and `--source` is required |
 | `--dry-run` | Only print the requests that would be sent |
 | `--yes` | Skip the interactive confirmation |
 | `--log` / `--no-log` | Whether to write the operation log (on by default) |
@@ -139,7 +148,8 @@ Two project metrics narrow the scan further, and both platforms supply them:
 
 `--version-types` filters releases rather than projects: only releases of the given
 channel (`release`, `beta`, `alpha`) are considered — Modrinth's `version_type`,
-CurseForge's `releaseType` (1/2/3).
+CurseForge's `releaseType` (1/2/3). With `--set-version-type` the same flag instead names
+the channel(s) to upgrade **from**.
 
 A name that matches no project anywhere is a usage error (exit 2) rather than a silent
 no-op, because "nothing needed changing" is the most expensive way for a tool that writes
@@ -148,6 +158,57 @@ fails instead of quietly filtering that platform down to zero. When a platform's
 list could not be loaded, the filter cannot be verified there and the run warns instead of
 guessing. The number of projects kept is printed, written to the operation log and echoed
 in `--json` (`filters`).
+
+## Changing the release type (beta → release)
+
+A second operation reclassifies releases that were published as `beta` once they have
+proven themselves: it upgrades the **release type** (`version_type` / `releaseType`) and
+leaves the game version tags exactly as they are.
+
+```powershell
+# Preview: the newest beta for 1.19.2, per project and loader
+version-backfill --source 1.19.2 --version-types beta --set-version-type release --dry-run
+
+# After confirming the list
+version-backfill --source 1.19.2 --version-types beta --set-version-type release
+
+# One project, and only the first few releases
+version-backfill --project create --source 1.19.2 --version-types beta `
+  --set-version-type release --limit 3
+```
+
+`--target` is rejected in this mode (there is nothing to add), and `--undo` refuses the
+flag. Only upgrades are allowed — `alpha < beta < release` — so a slip of the keyboard
+cannot turn a batch of releases back into betas.
+
+**What gets picked.** For every project, every `--source` game version and every loader
+(the vocabulary is `forge`, `fabric`, `neoforge`, `quilt`, `rift`, `liteloader`; exact,
+case-insensitive match, so `forge` and `neoforge` never merge, and a release with no
+recognizable loader — a datapack, say — forms its own stream), only the **newest
+publish** is considered. If that one is already the target type, the stream is skipped:
+an older beta is never resurrected. One publish can be the newest for several
+versions/loaders and is still written once; `--json` reports it as `latest_for`.
+
+Nothing is dropped silently. The scan prints one line per (game version × loader) with
+how many publishes it saw, how many became candidates, and why the rest were left alone
+(`already release`, `newest is another type`, `no publish date`).
+
+**What is guaranteed.** The game version tag list is never modified:
+
+- Modrinth is a partial `PATCH`: the body contains `version_type` and nothing else.
+- CurseForge's `update-file` replaces the whole object, so the tag IDs read at scan time
+  are sent back verbatim — including environment and loader entries. The adapter never
+  re-derives them, because that is the only place a tag could silently change.
+- Right before writing, the release is read again. If a newer publish appeared, or the
+  tags changed since the scan, the write is skipped (`no_longer_latest` /
+  `changed_since_scan`): CurseForge would otherwise overwrite a fresh edit with a stale
+  snapshot.
+- After writing, verification requires the new type **and** an unchanged tag set —
+  equality, not "contains". A dropped tag fails the run and the exit code is non-zero.
+
+`--undo` replays the recorded previous type, so a promotion is as reversible as a tag
+backfill, and the same safety net applies: a release whose type or tags were changed
+afterwards is skipped unless `--force` is given.
 
 ## Credentials
 
@@ -250,8 +311,10 @@ The document describes both `apply` and `--undo` runs:
 
 ```json
 {
-  "version": "0.5.0",
+  "version": "0.9.0",
   "mode": "apply",
+  "operation": "game_versions",
+  "channel": null,
   "dry_run": false,
   "ok": false,
   "exit_code": 1,
@@ -285,8 +348,10 @@ The document describes both `apply` and `--undo` runs:
           "release_id": "v1",
           "release": "1.0",
           "url": "https://modrinth.com/mod/demo/version/1.0",
+          "field": "game_versions",
           "from": ["1.21.3"],
           "to": ["1.21.3", "1.21.4"],
+          "latest_for": [],
           "result": "success",
           "verified": true,
           "error": null,
@@ -302,6 +367,15 @@ Reading it:
 
 - `exit_code` is the process exit code and `ok` is `exit_code == 0`, so a script does not
   have to re-derive success from the body.
+- `operation` says which field the run changes: `game_versions` (backfill) or
+  `version_type` (release-type upgrade); `channel` is the target type in the latter case
+  and `null` otherwise.
+- `releases[].field` matches `operation`, and `from` / `to` describe **that field** — for a
+  channel change they are one-element lists such as `["beta"]` → `["release"]`.
+- `releases[].latest_for` lists the `(game version, loader)` pairs a promotion was the
+  newest publish for (empty for tag runs).
+- `platforms[].scan` (promotion only) reports the scan per game version and loader:
+  `published`, `candidates`, and one key per skip reason.
 - `releases[].result` is one of `planned` (dry-run), `success`, `submitted` (written but the
   read-back was unavailable), `verification_failed`, `error`, or `skipped` — with a
   machine-readable `reason` (`truncated`, `changed_since_write`, `no_adapter`,
@@ -346,8 +420,9 @@ src/version_backfill/
   cli.py                 Shared flow: parse args, collect, display, confirm, write, summarize
   http.py                JSON / multipart requests, rate-limit retries
   i18n.py                Message catalog (English/Simplified Chinese) and language detection
-  models.py              Project / Release / Candidate / Query
+  models.py              Project / Release / Candidate / Query / ChannelState
   report.py              Structured run result (the --json document)
+  promotion.py           Release-type rules: newest publish per (version, loader)
   selection.py           Project selection (names, downloads, activity window)
   util.py                Small shared parsers (comma lists, project types, dedupe)
   undo.py                Reading an operation log back into restore entries
@@ -372,10 +447,17 @@ An adapter implements:
 - optionally `add_arguments(parser)` / `validate_args(args)` for its own flags, and
   `known_versions()` to pre-check which tags the platform knows
 
+Release-type support is a second, optional set of primitives (`supports_channels = True`):
+`channel_candidates()` (selection itself lives in `promotion.py`, adapters only map rows),
+`write_channel(project_id, release_id, channel, tag_ids)`, `read_release()` and
+`channel_request_summary()`. `apply`, verification, the pre-write recheck and `--undo` are
+built on top of them, so the whole flow is inherited the same way tag backfill is.
+
 Shared code knows nothing about platform-specific flags: each adapter declares them,
 validates them (raising `UsageError`, which the CLI turns into exit code 2) and reads them
 from the parsed arguments itself. `Query` only carries what every platform understands —
-the target and source versions. `apply`, verification and `--undo` are built on the two
+the target and source versions, and the target channel in promotion mode. `apply`,
+verification and `--undo` are built on the two
 write/read primitives, so a platform that can write and read back gets rollback for free.
 
 ## Caveats
@@ -390,6 +472,9 @@ write/read primitives, so a platform that can write and read back gets rollback 
   the Modrinth project and falls back to both).
 - The CurseForge backend filters `gameVersions` with "any match", so the adapter asks for
   the union of the source version IDs and then excludes non-matching releases locally.
+- Promotion is scoped by **publish time**: a version whose `date_published` was backdated
+  (Modrinth lets authors set it) can stop being "the newest". `scheduled` versions and
+  drafts are not counted as published, so they never win the race.
 - Verification compares against the tag list the API returned *before* writing. If that
   list were ever truncated by the backend, a post-write check could not detect it.
 

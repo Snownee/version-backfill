@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "version_backfill"
 dynamic = ["version"]
-description = "Bulk backfill Minecraft game version tags across Modrinth and CurseForge"
+description = "Bulk backfill Minecraft game version tags and release types across Modrinth and CurseForge"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
