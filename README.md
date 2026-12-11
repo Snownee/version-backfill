@@ -1,10 +1,10 @@
-# version_backfill
+# version-backfill
 
-[![CI](https://github.com/Snownee/version_backfill/actions/workflows/ci.yml/badge.svg)](https://github.com/Snownee/version_backfill/actions/workflows/ci.yml)
+[![CI](https://github.com/Snownee/version-backfill/actions/workflows/ci.yml/badge.svg)](https://github.com/Snownee/version-backfill/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-`version_backfill` is a small, dependency-free Python CLI for keeping Minecraft game
+`version-backfill` is a small, dependency-free Python CLI for keeping Minecraft game
 version tags in sync across mod-hosting platforms. It finds the releases that are still
 missing the target version, shows exactly what would change, applies the change after
 confirmation, and reads it back to verify — every platform is a small adapter
@@ -564,7 +564,7 @@ Newer than this file is the [changelog](CHANGELOG.md): it records what changed i
 version, including the **breaking** CLI changes between them.
 
 Bug reports and pull requests are welcome at
-[github.com/Snownee/version_backfill](https://github.com/Snownee/version_backfill/issues).
+[github.com/Snownee/version-backfill](https://github.com/Snownee/version-backfill/issues).
 Please run the test suite (and keep it green) before opening a PR.
 
 ## License

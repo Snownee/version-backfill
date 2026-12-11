@@ -70,11 +70,14 @@ jobs:
       - name: Build release notes from the changelog
         run: |
           python - "$TAG" <<'PY'
+          import os
           import re
           import sys
 
           tag = sys.argv[1]
           version = tag[1:] if tag.startswith("v") else tag
+          # 仓库名从环境里取：以后再改名，这里不用跟着动。
+          repo = os.environ.get("GITHUB_REPOSITORY") or "Snownee/version-backfill"
           changelog = open("CHANGELOG.md", encoding="utf-8").read()
           section = re.search(
               r"^## \[" + re.escape(version) + r"\][^\n]*\n(.*?)(?=^## \[|\Z)",
@@ -84,7 +87,7 @@ jobs:
           body = section.group(1).strip() if section else "See CHANGELOG.md."
           notes = (
               "```powershell\n"
-              f'pipx install "git+https://github.com/Snownee/version_backfill@{tag}"\n'
+              f'pipx install "git+https://github.com/{repo}@{tag}"\n'
               "```\n\n"
               "Python 3.9+, no third-party dependencies.\n\n"
               + body

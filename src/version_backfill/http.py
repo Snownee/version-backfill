@@ -12,7 +12,7 @@ from ._version import __version__
 from .i18n import t
 
 USER_AGENT = (
-    f"version-backfill/{__version__} (+https://github.com/Snownee/version_backfill)"
+    f"version-backfill/{__version__} (+https://github.com/Snownee/version-backfill)"
 )
 
 

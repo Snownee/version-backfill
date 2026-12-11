@@ -25,10 +25,10 @@ dependencies = []
 version-backfill = "version_backfill.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/Snownee/version_backfill"
-Repository = "https://github.com/Snownee/version_backfill"
-Issues = "https://github.com/Snownee/version_backfill/issues"
-Changelog = "https://github.com/Snownee/version_backfill/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/Snownee/version-backfill"
+Repository = "https://github.com/Snownee/version-backfill"
+Issues = "https://github.com/Snownee/version-backfill/issues"
+Changelog = "https://github.com/Snownee/version-backfill/blob/main/CHANGELOG.md"
 
 [tool.setuptools.dynamic]
 version = { attr = "version_backfill._version.__version__" }
