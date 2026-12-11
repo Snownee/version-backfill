@@ -1,0 +1,111 @@
+name: Release
+
+# 推一个 v* tag 就发一版：先跑测试，再构建 sdist/wheel，最后用 CHANGELOG 里对应的小节
+# 建（或更新）release。workflow_dispatch 用来重发一个已存在的 tag——比如构建失败、
+# 想补个资产，或者想改说明。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and publish a release for
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: test before releasing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -t . -v
+
+  publish:
+    name: build and publish the release
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      # 说明取自 CHANGELOG 的 `## [x.y.z]` 小节，前面补一段固定的安装说明——和手写的
+      # release 保持同样的形状。版本小节找不到时退回一句指路，发布本身不因此失败。
+      - name: Build release notes from the changelog
+        run: |
+          python - "$TAG" <<'PY'
+          import re
+          import sys
+
+          tag = sys.argv[1]
+          version = tag[1:] if tag.startswith("v") else tag
+          changelog = open("CHANGELOG.md", encoding="utf-8").read()
+          section = re.search(
+              r"^## \[" + re.escape(version) + r"\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              changelog,
+              re.MULTILINE | re.DOTALL,
+          )
+          body = section.group(1).strip() if section else "See CHANGELOG.md."
+          notes = (
+              "```powershell\n"
+              f'pipx install "git+https://github.com/Snownee/version_backfill@{tag}"\n'
+              "```\n\n"
+              "Python 3.9+, no third-party dependencies.\n\n"
+              + body
+              + "\n"
+          )
+          with open("release-notes.md", "w", encoding="utf-8") as handle:
+              handle.write(notes)
+          PY
+
+      # 重跑时不重复建 release：已存在就更新说明、覆盖资产。
+      - name: Publish
+        run: |
+          if [[ "$TAG" == *-* ]]; then
+            FLAGS=(--prerelease)
+          else
+            FLAGS=()
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file release-notes.md "${FLAGS[@]}"
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" \
+              --notes-file release-notes.md "${FLAGS[@]}" dist/*
+          fi

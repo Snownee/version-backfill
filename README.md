@@ -540,6 +540,26 @@ python -m unittest discover -s tests -t . -v
 The suite uses only `unittest` and `unittest.mock` — no network, no fixtures to install.
 CI runs it on Python 3.9–3.14, on Linux and Windows.
 
+### Releasing
+
+A release is a tag. Pushing one makes the
+[release workflow](.github/workflows/release.yml) run the tests, build the sdist and wheel,
+and publish a GitHub release:
+
+```powershell
+git tag -a v0.12.0 -m "v0.12.0: parallel platforms, live progress"
+git push origin v0.12.0
+```
+
+- The notes are the matching `## [x.y.z]` section of [CHANGELOG.md](CHANGELOG.md), prefixed
+  with the `pipx install` line for that tag; edit the release on GitHub if you want a
+  hand-written intro (as v0.5.0 and v0.7.0 have).
+- A tag containing a hyphen (`v0.13.0-rc1`) is published as a pre-release.
+- Re-running the workflow by hand (`workflow_dispatch` with the tag as input) updates the
+  existing release and re-uploads the assets instead of creating a second one.
+- Keep `_version.py` and the changelog in step with the tag: that number is what the built
+  package and `--version` report.
+
 Newer than this file is the [changelog](CHANGELOG.md): it records what changed in each
 version, including the **breaking** CLI changes between them.
 
