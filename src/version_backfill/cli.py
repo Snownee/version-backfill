@@ -24,6 +24,7 @@ from .platforms import (
 from .promotion import (
     SKIP_ALREADY_TARGET,
     SKIP_OTHER_CHANNEL,
+    SKIP_TOO_RECENT,
     SKIP_UNDATED,
     Scan,
 )
@@ -149,6 +150,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="TYPE",
         help=t("cli.arg.set_version_type"),
     )
+    parser.add_argument(
+        "--min-age",
+        metavar="WHEN",
+        help=t("cli.arg.min_age"),
+    )
     parser.add_argument("--dry-run", action="store_true", help=t("cli.arg.dry_run"))
     parser.add_argument("--yes", action="store_true", help=t("cli.arg.yes"))
     parser.add_argument(
@@ -225,6 +231,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 )
     elif args.target is None or args.source is None:
         parser.error(t("error.missing_target_source"))
+    # --min-age 说的是“最新那次发布要放多久”，只有改发布类型模式有这个概念；补标签
+    # 模式里静默忽略它就等于让用户以为筛过了，所以直接拒绝。
+    if args.min_age is not None and not args.set_version_type:
+        parser.error(t("error.min_age_needs_promotion"))
+    args.published_before = _published_before(args.min_age, parser)
     if args.limit is not None and args.limit < 1:
         parser.error(t("error.invalid_limit"))
     if args.min_downloads is not None and args.min_downloads < 0:
@@ -259,6 +270,7 @@ def _has_filters(args) -> bool:
         or args.updated_since
         or args.updated_until
         or args.version_types
+        or args.min_age is not None
     )
 
 
@@ -297,6 +309,20 @@ def _time_window(since, until, parser):
             )
         )
     return TimeWindow(start=start, end=end)
+
+
+def _published_before(value, parser):
+    """把 ``--min-age`` 解析成截止时刻：最新一次发布必须发布在这一刻或更早。
+
+    相对写法（``2mo``）按运行时刻往前数，日期写法取当天最后一刻（含当天）；两种都
+    在这里落成绝对时间，方便写进日志和 --json 复现。
+    """
+    if not value:
+        return None
+    cutoff = parse_time_bound(value, datetime.now(timezone.utc), end=True)
+    if cutoff is None:
+        parser.error(t("error.invalid_time", option="--min-age", value=value))
+    return cutoff
 
 
 def _selection(args: argparse.Namespace) -> list[str]:
@@ -545,7 +571,12 @@ def _collect(
             for scan in scans:
                 merged.merge(scan)
             report.platform(adapter.key, adapter.title).scan = merged.as_dict()
-            _print_scan(adapter, merged, str(scoped.target_channel or ""))
+            _print_scan(
+                adapter,
+                merged,
+                str(scoped.target_channel or ""),
+                scoped.published_before,
+            )
         for candidate in candidates:
             item = report.release(adapter.key, candidate.release.id)
             item.project_id = candidate.project.id
@@ -554,6 +585,8 @@ def _collect(
             item.url = candidate.url
             item.field = candidate.field
             item.latest_for = candidate.latest_for
+            item.published = _iso(candidate.release.published)
+            item.note = candidate.note
             if candidate.field == CHANNEL_FIELD:
                 # from/to 描述的是“被改的那个字段”，改渠道时就是渠道本身。
                 item.before = (candidate.release.channel,)
@@ -589,6 +622,7 @@ def _log_plan(plans, audit: AuditLog) -> None:
                 revert=dict(candidate.revert),
                 field=candidate.field,
                 latest_for=[list(pair) for pair in candidate.latest_for],
+                published=_iso(candidate.release.published),
                 note=candidate.note,
                 url=candidate.url,
             )
@@ -632,11 +666,18 @@ def _display(plans, targets: tuple[str, ...]) -> int:
     return total
 
 
-def _skip_label(reason: str, target: str = "") -> str:
+def _skip_label(reason: str, target: str = "", cutoff: str = "") -> str:
     """跳过原因的本地化短标签；未知原因原样返回（i18n 不该让命令失败）。"""
     if reason == SKIP_ALREADY_TARGET:
         return t("promotion.skip.latest_already_target", target=target)
+    if reason == SKIP_TOO_RECENT:
+        return t("promotion.skip.published_too_recent", cutoff=cutoff)
     return t(f"promotion.skip.{reason}")
+
+
+def _day(moment) -> str:
+    """UTC 日期，用来展示“截止到哪一天”；时间是 UTC 存的，本地时区只影响显示。"""
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%d")
 
 
 def _loader_label(loader: str) -> str:
@@ -648,23 +689,49 @@ def _latest_label(pairs) -> str:
     return t("display.latest_for", list=join(items))
 
 
-def _print_scan(adapter, scan: Scan, target: str) -> None:
+def _promote_note(candidate) -> str:
+    """候选的附注：它赢下了哪些 (版本, loader)、发布时间，以及会不会补标签。
+
+    发布时间要打出来：``--min-age`` 就是拿它判断的，用户得能自己复核“放够久了”。
+    补 environment 会真的改动标签，所以必须出现在列表里。
+    """
+    parts: list[str] = []
+    if candidate.latest_for:
+        latest = _latest_label(candidate.latest_for)
+        published = candidate.release.published
+        parts.append(
+            t("display.promote_note", latest=latest, date=_day(published))
+            if published is not None
+            else latest
+        )
+    if candidate.note:
+        parts.append(candidate.note)
+    return join(parts)
+
+
+def _print_scan(adapter, scan: Scan, target: str, published_before=None) -> None:
     """按 (游戏版本 × loader) 打出扫描明细，让“为什么只有这么几条”可解释。"""
     if not scan.streams:
         return
+    cutoff = _day(published_before) if published_before is not None else ""
     print(t("display.scan_header", title=adapter.title))
     for version in sorted(scan.streams):
         for loader in sorted(scan.streams[version]):
             counts = scan.streams[version][loader]
             details = []
-            for reason in (SKIP_ALREADY_TARGET, SKIP_OTHER_CHANNEL, SKIP_UNDATED):
+            for reason in (
+                SKIP_ALREADY_TARGET,
+                SKIP_OTHER_CHANNEL,
+                SKIP_TOO_RECENT,
+                SKIP_UNDATED,
+            ):
                 count = counts.get(reason, 0)
                 if count:
                     details.append(
                         t(
                             "display.scan_detail",
                             count=count,
-                            label=_skip_label(reason, target),
+                            label=_skip_label(reason, target, cutoff),
                         )
                     )
             print(
@@ -709,11 +776,7 @@ def _display_promote(plans, target: str, sources) -> int:
             index += 1
             print(f"  {index}. {project.title} — {project.url}")
             for candidate in items:
-                note = (
-                    t("display.note", note=_latest_label(candidate.latest_for))
-                    if candidate.latest_for
-                    else ""
-                )
+                note = _promote_note(candidate)
                 print(
                     t(
                         "display.promote_candidate",
@@ -721,7 +784,7 @@ def _display_promote(plans, target: str, sources) -> int:
                         status=candidate.release.status,
                         current=candidate.release.channel,
                         planned=target,
-                        note=note,
+                        note=t("display.note", note=note) if note else "",
                     )
                 )
     return total
@@ -1399,6 +1462,7 @@ def _run(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
         sources=sources,
         version_types=args.version_types,
         target_channel=args.set_version_type,
+        published_before=args.published_before,
     )
     selection = Selection(
         include=parse_specs(args.project, available()),
@@ -1415,6 +1479,7 @@ def _run(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
         "updated_since": _iso(args.time_window.start if args.time_window else None),
         "updated_until": _iso(args.time_window.end if args.time_window else None),
         "version_types": sorted(args.version_types) if args.version_types else [],
+        "min_age": _iso(args.published_before),
     }
 
     audit.event(
@@ -1432,6 +1497,7 @@ def _run(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
         updated_since=report.filters["updated_since"],
         updated_until=report.filters["updated_until"],
         version_types=list(report.filters["version_types"]),
+        min_age=report.filters["min_age"],
         limit=args.limit,
     )
 
@@ -1538,6 +1604,12 @@ def _run(args: argparse.Namespace, audit: AuditLog, report: Report) -> int:
             counts=counts,
         )
     )
+    adding = sum(
+        1 for _, _, candidates in plans for candidate in candidates if candidate.note
+    )
+    if adding:
+        # 只有显式要求补 environment 时才有；它确实会改动标签，确认前必须说清楚。
+        print(t("confirm.notice_environment", count=adding))
     if not args.yes:
         try:
             question = (

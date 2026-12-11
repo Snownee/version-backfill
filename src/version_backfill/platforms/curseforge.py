@@ -53,10 +53,12 @@ STATUS_NAMES = {
     16: "Published",
 }
 
-#: 发布类型（渠道）：后台用的是数字，和 Modrinth 的 release/beta/alpha 对应。
+#: 发布类型（渠道）：**读取**时后台给的是数字，和 Modrinth 的 release/beta/alpha 对应。
 RELEASE_TYPES = {1: "release", 2: "beta", 3: "alpha"}
-#: 反向映射：改发布类型时要发回去的数字。
-RELEASE_TYPE_IDS = {name: value for value, name in RELEASE_TYPES.items()}
+#: 写入时 ``update-file`` 的 schema 只认字符串（``alpha`` / ``beta`` / ``release``）。
+#: 读和写的形状不一致：把读取用的数字 1 发回去会被 400 拒绝——"Value 1 is not defined
+#: in enum. Path 'releaseType'"。所以写入直接用渠道名，不从这里取。
+CHANNEL_NAMES = frozenset(RELEASE_TYPES.values())
 
 _FILE_PAGE_SIZE = 50
 
@@ -129,13 +131,6 @@ class CurseForgePlatform(PlatformAdapter):
             {int(item) for item in raw}
         except ValueError:
             raise UsageError(t("error.invalid_curseforge_statuses")) from None
-        # 改发布类型时 environment 是原样带回去的，策略参数没有意义；显式传了就别装作
-        # 它生效了（auto 是默认值，无法区分“没传”和“传了 auto”，只拦其余取值）。
-        if (
-            getattr(args, "set_version_type", None)
-            and args.curseforge_environment != "auto"
-        ):
-            raise UsageError(t("curseforge.error.environment_promote"))
         token_file = getattr(args, "curseforge_token_file", None)
         if token_file:
             try:
@@ -348,6 +343,28 @@ class CurseForgePlatform(PlatformAdapter):
         ids = [self._environment_id(name) for name in names]
         return ids, names
 
+    def _added_environment(self, entries: list[dict]) -> tuple[list[int], list[str]]:
+        """改发布类型时额外补的 environment（默认一个都不补）。
+
+        只有文件一个 environment 都没有、且用户显式选了 ``client`` / ``server`` /
+        ``both`` 时才补。补标签确实会改变文件的标签集合，所以必须由命令行明确要求，
+        并在候选的 ``note`` 里写出来——默认的 ``auto`` / ``preserve`` 保持原样，
+        那种文件会在写入时被 CurseForge 拒绝，错误信息会说明冲突。
+        """
+        has_environment = any(
+            int(entry["ID"]) in self.by_id
+            and int(self.by_id[int(entry["ID"])]["gameVersionTypeID"])
+            == ENVIRONMENT_TYPE_ID
+            for entry in entries
+        )
+        if has_environment or self.environment in ("auto", "preserve"):
+            return [], []
+        if self.environment == "both":
+            names = ["Client", "Server"]
+        else:
+            names = [self.environment.capitalize()]
+        return [self._environment_id(name) for name in names], names
+
     def _environment_id(self, name: str) -> int:
         for item in self.by_name.get(name, []):
             if int(item["gameVersionTypeID"]) == ENVIRONMENT_TYPE_ID:
@@ -388,6 +405,11 @@ class CurseForgePlatform(PlatformAdapter):
     # 只能把写入前读到的 ID 原样带回，并在写前复查、写后等值校验。这里刻意不调用
     # ``_pick_target_id`` / ``_environment_ids``——它们是整条链路里唯一会重新推导标签
     # 的地方，也是唯一可能悄悄改动 Minecraft 版本的地方。
+    #
+    # 唯一的例外是 environment：CurseForge 现在要求文件至少带一个 environment 才能
+    # 写入，而有些老文件没有。这时只有用户在命令行显式指定 ``--curseforge-environment
+    # client|server|both`` 才会补上（``_added_environment``），并且列表和日志里会写明；
+    # 默认绝不替用户改标签，那种文件会带着解释被跳过。
 
     def channel_entries(self, project: Project, refresh: bool = False) -> list[Entry]:
         cached = self._channel_cache.get(project.id)
@@ -428,6 +450,7 @@ class CurseForgePlatform(PlatformAdapter):
             sorted(query.sources),
             query.version_types,
             str(query.target_channel or ""),
+            query.published_before,
         )
         target = str(query.target_channel or "")
         found: list[Candidate] = []
@@ -437,6 +460,14 @@ class CurseForgePlatform(PlatformAdapter):
             raw = row.get("gameVersions") or []
             current = tuple(str(item["Label"]) for item in raw)
             tag_ids = [int(item["ID"]) for item in raw if "ID" in item]
+            # 只有显式选 environment 时才补；补了就在 note 里写明，列表要能看见。
+            added_ids, added_names = self._added_environment(raw)
+            planned_ids = [*tag_ids, *added_ids]
+            note = (
+                t("curseforge.note.environment_added", names="+".join(added_names))
+                if added_names
+                else ""
+            )
             found.append(
                 Candidate(
                     project=project,
@@ -453,9 +484,9 @@ class CurseForgePlatform(PlatformAdapter):
                         loaders=entry.loaders,
                         published=entry.published,
                     ),
-                    planned=current,
+                    planned=current + tuple(added_names),
                     payload={CHANNEL_FIELD: target},
-                    # 还原 = 渠道回旧值 + 标签 ID 原样回传（整表回写必须带）。
+                    # 还原 = 渠道回旧值 + 写入前的标签 ID 原样回传（整表回写必须带）。
                     revert={
                         "fileID": int(entry.release_id),
                         CHANNEL_FIELD: entry.channel,
@@ -467,6 +498,8 @@ class CurseForgePlatform(PlatformAdapter):
                     ),
                     field=CHANNEL_FIELD,
                     latest_for=pick.latest_for,
+                    expected_tag_ids=tuple(planned_ids),
+                    note=note,
                 )
             )
         found.sort(key=lambda item: (item.release.label.lower(), item.release.id))
@@ -479,20 +512,31 @@ class CurseForgePlatform(PlatformAdapter):
         channel: str,
         tag_ids: Iterable[int] = (),
     ) -> None:
-        """update-file 整表回写：渠道换掉，gameVersions 原样带回。"""
+        """update-file 整表回写：渠道换掉，gameVersions 原样带回。
+
+        ``tag_ids`` 是这次要写回的完整标签列表：通常就是写入前的快照，只有在显式
+        要求补 environment 时才多了那几个 ID。
+        """
         ids = [int(item) for item in tag_ids]
         if not ids:
             # 没有标签快照就整表回写，等于把该文件的版本标签清空——宁可不写。
             raise PlatformError(
                 t("curseforge.error.no_tag_snapshot", release=release_id)
             )
+        if channel not in CHANNEL_NAMES:
+            # 不把不认识的渠道名发给平台：那只会换来一条难懂的 400。
+            raise PlatformError(
+                t("error.unknown_version_types", values=channel, kinds="release, beta, alpha")
+            )
         self._update_file(
             project_id,
             {
                 "fileID": int(release_id),
-                "releaseType": RELEASE_TYPE_IDS[channel],
+                # 字符串枚举，见 CHANNEL_NAMES 的说明。
+                "releaseType": channel,
                 "gameVersions": ids,
             },
+            promote=True,
         )
 
     def read_release(self, project_id: str, release_id: str) -> ChannelState | None:
@@ -509,7 +553,9 @@ class CurseForgePlatform(PlatformAdapter):
     def channel_request_summary(self, candidate: Candidate) -> str:
         return f"POST project {candidate.project.id} update-file"
 
-    def _update_file(self, project_id: str, metadata: Mapping[str, Any]) -> None:
+    def _update_file(
+        self, project_id: str, metadata: Mapping[str, Any], *, promote: bool = False
+    ) -> None:
         try:
             post_multipart(
                 f"{SITE_BASE}/api/projects/{project_id}/update-file",
@@ -519,9 +565,14 @@ class CurseForgePlatform(PlatformAdapter):
             )
         except ApiError as exc:
             if exc.status == 400 and "1021" in exc.body:
-                raise PlatformError(
-                    t("curseforge.error.environment_required")
-                ) from None
+                # 补标签模式可以自己挑一个 environment；改发布类型模式承诺不动标签，
+                # 所以只能把冲突讲清楚，不能替用户改。
+                key = (
+                    "curseforge.error.environment_required_promote"
+                    if promote
+                    else "curseforge.error.environment_required"
+                )
+                raise PlatformError(t(key)) from None
             raise
 
     def write_versions(

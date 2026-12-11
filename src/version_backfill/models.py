@@ -56,8 +56,8 @@ class Candidate:
 
     project: Project
     release: Release
-    #: ``field`` 为 ``game_versions`` 时是写入后的标签，为 ``version_type`` 时是当前标签
-    #: （不改标签，只用来读回校验）。
+    #: ``field`` 为 ``game_versions`` 时是写入后的标签，为 ``version_type`` 时是写入后
+    #: 应有的标签（通常与当前相同；显式补 environment 时会多出它），读回校验用。
     planned: tuple[str, ...]
     payload: Mapping[str, Any]
     url: str = ""
@@ -69,6 +69,9 @@ class Candidate:
     field: str = TAG_FIELD
     #: 改发布类型时：这个发布是哪些 ``(游戏版本, loader)`` 的最新。
     latest_for: tuple[tuple[str, str], ...] = ()
+    #: 改发布类型时读回校验要期望的标签 ID（CurseForge 补 environment 时会与写入前
+    #: 不同）。空表示用 ``revert`` 里记录的那份快照。
+    expected_tag_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -95,3 +98,6 @@ class Query:
     version_types: frozenset[str] | None = None
     #: 改发布类型模式下的目标渠道；None 表示这是普通的补标签模式。
     target_channel: str | None = None
+    #: 改发布类型模式下的发布年龄下限（``--min-age`` 解析成的截止时刻）：最新一次发布
+    #: 必须发布在这一刻或更早。None 表示不按年龄筛。
+    published_before: datetime | None = None

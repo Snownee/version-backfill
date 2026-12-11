@@ -8,11 +8,13 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from unittest import mock
 
 from tests.helpers import make_args, make_query
 
+from version_backfill import i18n
 from version_backfill.http import ApiError
 from version_backfill.models import Candidate, Project, Release
 from version_backfill.platforms.base import PlatformError, UsageError
@@ -75,13 +77,12 @@ class ValidateArgsTests(unittest.TestCase):
     def test_default_is_accepted(self) -> None:
         CurseForgePlatform.validate_args(make_args())
 
-    def test_environment_is_rejected_in_promote_mode(self) -> None:
-        # 改发布类型时 environment 原样带回，策略参数没有意义；不能装作它生效了。
-        with self.assertRaises(UsageError) as caught:
-            CurseForgePlatform.validate_args(
-                make_args(set_version_type="release", curseforge_environment="client")
-            )
-        self.assertIn("--curseforge-environment", str(caught.exception))
+    def test_environment_is_accepted_in_promote_mode(self) -> None:
+        # 显式指定 environment 现在有意义：给没有 environment 的老文件补上（见
+        # CurseForgePlatform._added_environment）。默认的 auto/preserve 仍然一个都不补。
+        CurseForgePlatform.validate_args(
+            make_args(set_version_type="release", curseforge_environment="both")
+        )
 
     def test_auto_environment_is_accepted_in_promote_mode(self) -> None:
         CurseForgePlatform.validate_args(make_args(set_version_type="release"))
@@ -505,6 +506,29 @@ class ApplyTests(unittest.TestCase):
                 adapter.apply(_candidate())
         self.assertIn("environment", str(caught.exception))
 
+    def test_missing_environment_on_a_promotion_says_tags_would_change(self) -> None:
+        # 改发布类型承诺不动标签，所以这里不能替用户补 environment，只能讲清楚冲突。
+        i18n.set_language("en")
+        self.addCleanup(i18n.set_language, "en")
+        adapter = _adapter()
+        with mock.patch(
+            "version_backfill.platforms.curseforge.post_multipart",
+            side_effect=ApiError(400, '{"error":1021}'),
+        ):
+            with self.assertRaises(PlatformError) as caught:
+                adapter.write_channel("4242", "12", "release", (10, 20))
+        self.assertIn("environment", str(caught.exception))
+        self.assertIn("tags", str(caught.exception))
+
+    def test_unknown_channel_is_rejected_before_the_request(self) -> None:
+        adapter = _adapter()
+        with mock.patch(
+            "version_backfill.platforms.curseforge.post_multipart"
+        ) as patched:
+            with self.assertRaises(PlatformError):
+                adapter.write_channel("4242", "12", "stable", (10, 20))
+        patched.assert_not_called()
+
     def test_other_errors_propagate(self) -> None:
         adapter = _adapter()
         with mock.patch(
@@ -587,6 +611,52 @@ class ChannelCandidatesTests(unittest.TestCase):
             candidate.latest_for, (("1.19.2", "forge"),)
         )
 
+    def test_explicit_environment_is_added_when_the_file_has_none(self) -> None:
+        adapter = _adapter(curseforge_environment="both")
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json",
+            return_value=[dict(CHANNEL_ROWS[1])],
+        ):
+            found, _ = adapter.channel_candidates(PROJECT, _channel_query())
+        candidate = found[0]
+        self.assertEqual(
+            candidate.planned, ("1.19.2", "Forge", "Client", "Server")
+        )
+        self.assertEqual(candidate.expected_tag_ids, (10, 20, 300, 301))
+        # 还原快照仍然是写入前的那一份，一个环境标签都不多。
+        self.assertEqual(candidate.revert["gameVersions"], [10, 20])
+        self.assertIn("environment", candidate.note)
+
+    def test_default_policy_never_adds_environment(self) -> None:
+        # 默认不改标签：这种文件会被平台拒绝，错误信息负责解释冲突。
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json",
+            return_value=[dict(CHANNEL_ROWS[1])],
+        ):
+            found, _ = self.adapter.channel_candidates(PROJECT, _channel_query())
+        self.assertEqual(found[0].planned, ("1.19.2", "Forge"))
+        self.assertEqual(found[0].expected_tag_ids, (10, 20))
+        self.assertEqual(found[0].note, "")
+
+    def test_an_existing_environment_is_never_duplicated(self) -> None:
+        adapter = _adapter(curseforge_environment="both")
+        rows = [
+            dict(
+                CHANNEL_ROWS[1],
+                gameVersions=[
+                    {"ID": 10, "Label": "1.19.2"},
+                    {"ID": 20, "Label": "Forge"},
+                    {"ID": 301, "Label": "Server"},
+                ],
+            )
+        ]
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json", return_value=rows
+        ):
+            found, _ = adapter.channel_candidates(PROJECT, _channel_query())
+        self.assertEqual(found[0].planned, ("1.19.2", "Forge", "Server"))
+        self.assertEqual(found[0].expected_tag_ids, (10, 20, 301))
+
     def test_a_release_can_win_several_versions(self) -> None:
         rows = [dict(CHANNEL_ROWS[2], gameVersions=[
             {"ID": 10, "Label": "1.19.2"},
@@ -624,7 +694,7 @@ class ChannelWriteTests(unittest.TestCase):
         self.assertEqual(field, "metadata")
         self.assertEqual(
             metadata,
-            {"fileID": 12, "releaseType": 1, "gameVersions": [10, 20]},
+            {"fileID": 12, "releaseType": "release", "gameVersions": [10, 20]},
         )
 
     def test_refuses_to_write_without_a_tag_snapshot(self) -> None:
@@ -693,6 +763,30 @@ class ChannelVerifyTests(unittest.TestCase):
     def test_false_when_an_environment_tag_disappeared(self) -> None:
         rows = [dict(CHANNEL_ROWS[1], releaseType=1, gameVersions=[{"ID": 10, "Label": "1.19.2"}])]
         self.assertFalse(self._verify(rows))
+
+    def test_true_when_the_explicitly_added_environment_is_there(self) -> None:
+        # 显式补 environment 的那次写入，读回必须同时看到渠道、原标签和新增的环境。
+        candidate = replace(
+            _channel_candidate(),
+            planned=("1.19.2", "Forge", "Client", "Server"),
+            expected_tag_ids=(10, 20, 300, 301),
+        )
+        rows = [
+            dict(
+                CHANNEL_ROWS[1],
+                releaseType=1,
+                gameVersions=[
+                    {"ID": 10, "Label": "1.19.2"},
+                    {"ID": 20, "Label": "Forge"},
+                    {"ID": 300, "Label": "Client"},
+                    {"ID": 301, "Label": "Server"},
+                ],
+            )
+        ]
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json", return_value=rows
+        ):
+            self.assertTrue(self.adapter.verify_channel(candidate))
 
 
 class ChannelPreflightTests(unittest.TestCase):

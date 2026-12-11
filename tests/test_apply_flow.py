@@ -514,6 +514,7 @@ class JsonOutputTests(unittest.TestCase):
                 "updated_since": None,
                 "updated_until": None,
                 "version_types": [],
+                "min_age": None,
             },
         )
 

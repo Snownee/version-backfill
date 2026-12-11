@@ -220,6 +220,7 @@ class ModrinthPlatform(PlatformAdapter):
             sorted(query.sources),
             query.version_types,
             str(query.target_channel or ""),
+            query.published_before,
         )
         target = str(query.target_channel or "")
         found: list[Candidate] = []

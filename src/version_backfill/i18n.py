@@ -137,6 +137,14 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "zh": "不补版本标签，改为修改发布类型：把每个（游戏版本、loader）最新一次发布从 "
         "--version-types 升级成这个类型，游戏版本标签原样不动；此时不能用 --target",
     },
+    "cli.arg.min_age": {
+        "en": "With --set-version-type: only upgrade a publish once it is at least this "
+        "old: 2mo / 3w / 1y, or a date like 2026-10-11 (published on or before it). A "
+        "newer publish skips the whole (game version, loader) stream",
+        "zh": "配合 --set-version-type：最新一次发布要放了至少这么久才升级：2mo / 3w / "
+        "1y，或日期 2026-10-11（发布时间不晚于当天）。更新的发布会跳过整条"
+        "（游戏版本、loader）流",
+    },
     "cli.arg.dry_run": {
         "en": "Only list the requests that would be sent",
         "zh": "只列出并打印将发送的请求",
@@ -199,8 +207,12 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     "curseforge.arg.environment": {
         "en": "Environment policy: auto infers it from the Modrinth project "
-        "(default); preserve keeps only the existing values",
-        "zh": "Environment 处理方式：auto 按 Modrinth 项目设置推断（默认）；preserve 只保留现有",
+        "(default); preserve keeps only the existing values; client / server / both "
+        "force one, and with --set-version-type they are the only values that add an "
+        "environment to a file that has none",
+        "zh": "Environment 处理方式：auto 按 Modrinth 项目设置推断（默认）；preserve 只保留"
+        "现有；client / server / both 强制指定，配合 --set-version-type 时也只有这几个值"
+        "会给没有 environment 的文件补上",
     },
     # 运行期提示
     "platform.init_failed": {
@@ -303,6 +315,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
     "display.latest_for": {
         "en": "latest for {list}",
         "zh": "最新：{list}",
+    },
+    "display.promote_note": {
+        "en": "{latest}, published {date}",
+        "zh": "{latest}，发布于 {date}",
     },
     # 写入与校验
     "apply.failed": {
@@ -434,10 +450,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     "error.undo_filter": {
         "en": "--undo cannot be combined with project or release filters (--project, "
-        "--exclude-project, --min-downloads, --updated-*, --version-types); it "
-        "restores whatever the log recorded.",
+        "--exclude-project, --min-downloads, --updated-*, --version-types, --min-age); "
+        "it restores whatever the log recorded.",
         "zh": "--undo 不能与项目/发布筛选（--project、--exclude-project、--min-downloads、"
-        "--updated-*、--version-types）一起使用；它还原日志里记录的内容。",
+        "--updated-*、--version-types、--min-age）一起使用；它还原日志里记录的内容。",
     },
     "error.invalid_limit": {
         "en": "--limit must be a positive integer.",
@@ -502,6 +518,11 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "order is alpha < beta < release.",
         "zh": "只允许升级：不能把 {source} 改成 {target}；顺序是 alpha < beta < release。",
     },
+    "error.min_age_needs_promotion": {
+        "en": "--min-age only applies with --set-version-type: it decides how long the "
+        "newest publish must have settled before it is upgraded.",
+        "zh": "--min-age 只能配合 --set-version-type 使用：它决定最新一次发布要放多久才升级。",
+    },
     "error.no_channel_support": {
         "en": "[{title}] cannot change the release type.",
         "zh": "[{title}] 不支持修改发布类型。",
@@ -526,6 +547,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
     "promotion.skip.undated": {
         "en": "no publish date",
         "zh": "没有发布时间",
+    },
+    "promotion.skip.published_too_recent": {
+        "en": "newest is newer than {cutoff}",
+        "zh": "最新发布晚于 {cutoff}",
     },
     "promotion.skip.no_longer_latest": {
         "en": "a newer publish appeared",
@@ -587,6 +612,13 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "\nOnly the release type changes: game version tags stay exactly as they "
         "are, nothing is re-uploaded ({counts}).",
         "zh": "\n只会修改发布类型，游戏版本标签原样不动，不会重新上传或改动文件（{counts}）。",
+    },
+    "confirm.notice_environment": {
+        "en": "\nNote: {count} file(s) have no environment on CurseForge, so this write "
+        "also adds the environment named above; CurseForge will not let a later --undo "
+        "take it away.",
+        "zh": "\n注意：其中 {count} 个文件在 CurseForge 上没有 environment，本次写入会同时补上"
+        "上面写明的 environment；之后 CurseForge 不允许再用 --undo 把它去掉。",
     },
     "confirm.question_channel": {
         "en": "Upgrade the release type of these {total} release(s) ({sources}) to "
@@ -674,15 +706,20 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "zh": "CurseForge 要求至少选择一个 environment（Client/Server）；"
         "可用 --curseforge-environment 指定",
     },
+    "curseforge.error.environment_required_promote": {
+        "en": "CurseForge now requires at least one environment (Client/Server) to "
+        "update a file, and this file has none; adding it would change its tags, which "
+        "a release-type change must not do — set the environment on CurseForge first",
+        "zh": "CurseForge 现在要求文件至少带一个 environment（Client/Server），而这个文件"
+        "没有；补上它会改动标签，而改发布类型承诺不动标签——请先在 CurseForge 上补好再重跑",
+    },
     "curseforge.error.no_tag_snapshot": {
         "en": "no game-version snapshot for {release}; refusing to rewrite its tags",
         "zh": "没有 {release} 的游戏版本快照；拒绝整表回写它的标签",
     },
-    "curseforge.error.environment_promote": {
-        "en": "--curseforge-environment does not apply with --set-version-type: the "
-        "existing environment tags are sent back unchanged",
-        "zh": "--curseforge-environment 在 --set-version-type 下无效：原有的 environment "
-        "标签会原样带回",
+    "curseforge.note.environment_added": {
+        "en": "adds environment: {names}",
+        "zh": "补 environment：{names}",
     },
 }
 

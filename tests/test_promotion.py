@@ -10,6 +10,7 @@ from version_backfill.promotion import (
     SKIP_CHANGED_SINCE_SCAN,
     SKIP_NO_LONGER_LATEST,
     SKIP_OTHER_CHANNEL,
+    SKIP_TOO_RECENT,
     SKIP_UNDATED,
     Entry,
     Scan,
@@ -153,6 +154,51 @@ class SelectTests(unittest.TestCase):
         scan = select(entries, ["1.19.2"], frozenset({"release"}), "beta")
         self.assertEqual(scan.picks, [])
         self.assertEqual(scan.skips[SKIP_OTHER_CHANNEL], 1)
+
+
+class AgeTests(unittest.TestCase):
+    """R3：最新那次发布必须“放够久”，否则整条流跳过，不向更老的发布回落。"""
+
+    def test_a_too_new_publish_skips_the_stream(self) -> None:
+        entries = [entry("old", minutes=0), entry("new", minutes=10)]
+        scan = select(
+            entries,
+            ["1.19.2"],
+            frozenset({"beta"}),
+            "release",
+            BASE + timedelta(minutes=5),
+        )
+        # 老的 beta 虽然够老，但它已经不是最新，不能被顶上来。
+        self.assertEqual(scan.picks, [])
+        self.assertEqual(scan.skips[SKIP_TOO_RECENT], 1)
+        self.assertEqual(
+            scan.streams["1.19.2"]["fabric"], {"published": 2, "candidates": 0, SKIP_TOO_RECENT: 1}
+        )
+
+    def test_the_cutoff_is_inclusive(self) -> None:
+        entries = [entry("new", minutes=10)]
+        scan = select(
+            entries,
+            ["1.19.2"],
+            frozenset({"beta"}),
+            "release",
+            BASE + timedelta(minutes=10),
+        )
+        self.assertEqual(pick_ids(scan), ["new"])
+
+    def test_without_a_cutoff_age_is_not_filtered(self) -> None:
+        entries = [entry("new", minutes=10)]
+        scan = select(entries, ["1.19.2"], frozenset({"beta"}), "release")
+        self.assertEqual(pick_ids(scan), ["new"])
+
+    def test_already_target_is_reported_before_age(self) -> None:
+        # 已经是 release 的流本来就没得升；不该被算成“太新”。
+        entries = [entry("new-release", channel="release", minutes=10)]
+        scan = select(
+            entries, ["1.19.2"], frozenset({"beta"}), "release", BASE
+        )
+        self.assertEqual(scan.skips[SKIP_ALREADY_TARGET], 1)
+        self.assertEqual(scan.skips.get(SKIP_TOO_RECENT, 0), 0)
 
 
 class MergeTests(unittest.TestCase):

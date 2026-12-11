@@ -4,15 +4,18 @@
 把平台数据翻译成 :class:`Entry`，拿回 :class:`Scan` 之后再把 ``release_id`` 映射回自己
 的行（标签 ID 之类的平台私有数据不进共享模型）。
 
-规则只有三条，都是“减少候选”的，而不是“猜”的：
+规则只有四条，都是“减少候选”的，而不是“猜”的：
 
 * **R0 最新**：对每个 ``(项目, MC 版本, loader)`` 只取发布时间最新的那个发布。同一个
   发布可以同时是多个 ``(版本, loader)`` 的最新，最终只算一条候选。
 * **R1 渠道**：当前发布类型必须落在来源渠道集合里（命令行 ``--version-types``）。
 * **R2 方向**：只允许升级，由参数解析阶段校验，这里不再重复判断。
+* **R3 年龄**：最新那次发布必须早于 ``--min-age`` 解析出的截止时刻，也就是“已经放了
+  足够久”。晚于它的流整条跳过。
 
 最新那次发布已经是目标渠道时**跳过整条流**，不向更老的发布回落：那正是“历史 beta
-不要被批量刷成 release”的意思。
+不要被批量刷成 release”的意思。R3 同理：一个昨天刚发的 beta 说明这条流还在活跃，
+即使更早的 beta 已经“够老”，也不该拿旧的顶上。
 
 为什么按 loader 分流出而不用“时间相近算一批”这种启发式：CurseForge 没有发布组字段，
 而 Forge/Fabric 双发时文件名通常不同，按名字归组会在最常见的场景下失效；按发布时间
@@ -28,9 +31,10 @@ from typing import Iterable, Sequence
 
 from .util import CHANNEL_RANK
 
-#: 跳过原因。前三个出现在扫描阶段，后两个出现在写入前的复查阶段。
+#: 跳过原因。前四个出现在扫描阶段，后两个出现在写入前的复查阶段。
 SKIP_ALREADY_TARGET = "latest_already_target"
 SKIP_OTHER_CHANNEL = "latest_other_channel"
+SKIP_TOO_RECENT = "published_too_recent"
 SKIP_UNDATED = "undated"
 SKIP_NO_LONGER_LATEST = "no_longer_latest"
 SKIP_CHANGED_SINCE_SCAN = "changed_since_scan"
@@ -106,8 +110,13 @@ def select(
     versions: Iterable[str],
     source_channels: frozenset[str] | None,
     target_channel: str,
+    published_before: datetime | None = None,
 ) -> Scan:
-    """按 R0/R1 选出该升级的发布；每个 ``(版本, loader)`` 最多一条。"""
+    """按 R0/R1/R3 选出该升级的发布；每个 ``(版本, loader)`` 最多一条。
+
+    ``published_before`` 是 ``--min-age`` 解析出的绝对截止时刻：最新一次发布晚于它
+    （还没“放够久”）时整条流跳过。None 表示不按年龄筛。
+    """
     sources = frozenset(source_channels or ())
     scan = Scan()
     # release_id -> 它赢下的 (版本, loader)；保持首次出现的顺序，最后统一排序。
@@ -146,6 +155,11 @@ def select(
                 # 渠道更低（例如来源是 beta、最新却是 alpha），或者平台没给渠道。
                 counts[SKIP_OTHER_CHANNEL] = counts.get(SKIP_OTHER_CHANNEL, 0) + 1
                 scan.skips[SKIP_OTHER_CHANNEL] += 1
+                continue
+            if published_before is not None and newest.published > published_before:
+                # 才发的 beta 还没“证明自己”：等它放够久再来，且不向更老的发布回落。
+                counts[SKIP_TOO_RECENT] = counts.get(SKIP_TOO_RECENT, 0) + 1
+                scan.skips[SKIP_TOO_RECENT] += 1
                 continue
 
             counts["candidates"] += 1

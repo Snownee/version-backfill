@@ -82,6 +82,9 @@ version-backfill --undo logs/version_backfill/20261211-041714-68548.jsonl --dry-
 
 # 8. Upgrade the release type of the newest beta per game version and loader
 version-backfill --source 1.19.2 --version-types beta --set-version-type release --dry-run
+
+# 9. Same, but only for betas that have been out for at least two months
+version-backfill --source 1.19.2 --version-types beta --set-version-type release --min-age 2mo --dry-run
 ```
 
 A platform whose credentials are missing is skipped with a warning; the run fails only if
@@ -107,6 +110,7 @@ no platform is left. The default project type is `mod`; use `--types all` for ev
 | `--updated-until WHEN` | Only handle projects active at or before WHEN (same formats); combine with `--updated-since` for a range |
 | `--version-types` | Only handle releases of these channels: `release` / `beta` / `alpha` (default: all); with `--set-version-type` it names the channel(s) to upgrade **from** |
 | `--set-version-type TYPE` | Change the release type instead of adding version tags: upgrade the newest publish of every (game version, loader) to `release` / `beta` / `alpha`, leaving the game version tags untouched; `--target` is not allowed and `--source` is required |
+| `--min-age WHEN` | With `--set-version-type`: only upgrade the newest publish once it is at least this old — `2mo` / `3w` / `1y`, or a date such as `2026-10-11` (published on or before that day) |
 | `--dry-run` | Only print the requests that would be sent |
 | `--yes` | Skip the interactive confirmation |
 | `--log` / `--no-log` | Whether to write the operation log (on by default) |
@@ -114,7 +118,7 @@ no platform is left. The default project type is `mod`; use `--types all` for ev
 | `--lang auto\|en\|zh` | Message language (default `auto`: system locale, English fallback) |
 | `--modrinth-user` / `--modrinth-statuses` / `--modrinth-token-file` | Modrinth only |
 | `--curseforge-role` / `--curseforge-statuses` / `--curseforge-token-file` | CurseForge only |
-| `--curseforge-environment auto\|preserve\|client\|server\|both` | CurseForge environment policy |
+| `--curseforge-environment auto\|preserve\|client\|server\|both` | CurseForge environment policy; with `--set-version-type`, `client` / `server` / `both` are the only values that add an environment to a file that has none |
 
 ### Selecting projects
 
@@ -149,7 +153,10 @@ Two project metrics narrow the scan further, and both platforms supply them:
 `--version-types` filters releases rather than projects: only releases of the given
 channel (`release`, `beta`, `alpha`) are considered — Modrinth's `version_type`,
 CurseForge's `releaseType` (1/2/3). With `--set-version-type` the same flag instead names
-the channel(s) to upgrade **from**.
+the channel(s) to upgrade **from**. `--min-age` belongs to the same release-level group and
+narrows promotion further (see
+[Changing the release type](#changing-the-release-type-beta--release)). Both compose with
+the project filters above.
 
 A name that matches no project anywhere is a usage error (exit 2) rather than a silent
 no-op, because "nothing needed changing" is the most expensive way for a tool that writes
@@ -175,6 +182,10 @@ version-backfill --source 1.19.2 --version-types beta --set-version-type release
 # One project, and only the first few releases
 version-backfill --project create --source 1.19.2 --version-types beta `
   --set-version-type release --limit 3
+
+# Only after the newest beta has been out for two months
+version-backfill --source 1.19.2 --version-types beta `
+  --set-version-type release --min-age 2mo
 ```
 
 `--target` is rejected in this mode (there is nothing to add), and `--undo` refuses the
@@ -189,9 +200,20 @@ publish** is considered. If that one is already the target type, the stream is s
 an older beta is never resurrected. One publish can be the newest for several
 versions/loaders and is still written once; `--json` reports it as `latest_for`.
 
+`--min-age WHEN` adds a waiting period: the newest publish is only upgraded once it is at
+least that old. It takes the same `WHEN` forms as `--updated-*` — `2mo` / `3w` / `1y`
+counting back from the run, or a date such as `2026-10-11` (published on or before that
+day) — and is resolved to an absolute cut-off before the run, so the log and `--json`
+(`filters.min_age`) record what was really applied. A stream whose newest publish is newer
+than the cut-off is skipped as a whole (`published_too_recent`), never downgraded to an
+older beta that happens to be old enough: a fresh beta means the stream is still active.
+`--min-age` is promotion-only; in a tag backfill it exits 2 instead of being silently
+ignored.
+
 Nothing is dropped silently. The scan prints one line per (game version × loader) with
 how many publishes it saw, how many became candidates, and why the rest were left alone
-(`already release`, `newest is another type`, `no publish date`).
+(`already release`, `newest is another type`, `newest is newer than <date>`,
+`no publish date`).
 
 **What is guaranteed.** The game version tag list is never modified:
 
@@ -199,11 +221,17 @@ how many publishes it saw, how many became candidates, and why the rest were lef
 - CurseForge's `update-file` replaces the whole object, so the tag IDs read at scan time
   are sent back verbatim — including environment and loader entries. The adapter never
   re-derives them, because that is the only place a tag could silently change.
+- The one exception is a file that has **no** environment tag at all: CurseForge now
+  refuses any `update-file` without one. Such a file fails with an explanation by default;
+  `--curseforge-environment client|server|both` is the explicit opt-in that adds that tag
+  (the scan listing and the operation log name it as `adds environment: …`). That write
+  does change the tag set, and CurseForge will not let a later `--undo` remove the
+  environment again.
 - Right before writing, the release is read again. If a newer publish appeared, or the
   tags changed since the scan, the write is skipped (`no_longer_latest` /
   `changed_since_scan`): CurseForge would otherwise overwrite a fresh edit with a stale
   snapshot.
-- After writing, verification requires the new type **and** an unchanged tag set —
+- After writing, verification requires the new type **and** the planned tag set —
   equality, not "contains". A dropped tag fails the run and the exit code is non-zero.
 
 `--undo` replays the recorded previous type, so a promotion is as reversible as a tag
@@ -328,7 +356,8 @@ The document describes both `apply` and `--undo` runs:
     "min_downloads": null,
     "updated_since": null,
     "updated_until": null,
-    "version_types": []
+    "version_types": [],
+    "min_age": null
   },
   "truncated": null,
   "warnings": ["Modrinth: MODRINTH_TOKEN is required, or name the account with --modrinth-user"],
@@ -352,6 +381,8 @@ The document describes both `apply` and `--undo` runs:
           "from": ["1.21.3"],
           "to": ["1.21.3", "1.21.4"],
           "latest_for": [],
+          "published": null,
+          "note": null,
           "result": "success",
           "verified": true,
           "error": null,
@@ -374,6 +405,11 @@ Reading it:
   channel change they are one-element lists such as `["beta"]` → `["release"]`.
 - `releases[].latest_for` lists the `(game version, loader)` pairs a promotion was the
   newest publish for (empty for tag runs).
+- `releases[].published` is that publish's timestamp (UTC ISO), i.e. what `--min-age`
+  judged; `null` for tag runs and for entries without a publish date.
+- `releases[].note` carries anything the human listing said that a script may care about —
+  today that is `adds environment: Client+Server` when a promotion also adds the
+  environment tag CurseForge requires; `null` otherwise.
 - `platforms[].scan` (promotion only) reports the scan per game version and loader:
   `published`, `candidates`, and one key per skip reason.
 - `releases[].result` is one of `planned` (dry-run), `success`, `submitted` (written but the
@@ -383,8 +419,9 @@ Reading it:
 - `from` is the tag list recorded before this run's write, `to` what it writes.
 - `filters` echoes every selection filter: the project names as given, `min_downloads`,
   the release `version_types`, and the resolved absolute `updated_since` / `updated_until`
-  (UTC, so a `7d` in the command line becomes a fixed instant). Unset keys are `null` or
-  an empty list. `--undo` never selects projects, so there the whole object is `null`.
+  / `min_age` (UTC, so a `7d` or `2mo` in the command line becomes a fixed instant). Unset
+  keys are `null` or an empty list. `--undo` never selects projects, so there the whole
+  object is `null`.
 - The document is pure ASCII (`\uXXXX` escapes for non-English text), so a console or pipe
   with a legacy encoding cannot corrupt it — a real risk on Windows.
 - Usage errors that argparse catches before the run starts (missing `--target`, ...) still

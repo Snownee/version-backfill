@@ -47,6 +47,10 @@ class ReleaseReport:
     field: str = TAG_FIELD
     #: 改发布类型时：这个发布是哪些 (游戏版本, loader) 的最新。
     latest_for: tuple[tuple[str, str], ...] = ()
+    #: 发布时间（UTC ISO）；改发布类型时 ``--min-age`` 就是拿它判断的，所以要写出来。
+    published: str = ""
+    #: 需要人注意的附注（例如“这次写入会补 environment”）；没有时为空。
+    note: str = ""
 
     def effective_result(self, dry_run: bool) -> str:
         if dry_run and self.result == "pending":
@@ -67,6 +71,8 @@ class ReleaseReport:
                 {"game_version": version, "loader": loader}
                 for version, loader in self.latest_for
             ],
+            "published": self.published or None,
+            "note": self.note or None,
             "result": self.effective_result(dry_run),
             "verified": self.verified,
             "error": self.error or None,

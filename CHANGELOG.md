@@ -11,6 +11,49 @@ it.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-11
+
+### Added
+
+- `--min-age WHEN`: with `--set-version-type`, a stream's newest publish is only upgraded
+  once it is at least that old. It takes the `--updated-*` forms — `2mo` / `3w` / `1y`,
+  a date such as `2026-10-11` (published on or before that day), or an ISO timestamp — and
+  is resolved to an absolute cut-off before the run, so the log and `--json` record what
+  was really applied. A newest publish newer than the cut-off skips the whole
+  (game version, loader) stream as `published_too_recent`, never falling back to an older
+  beta that happens to be old enough: a fresh beta means the stream is still active.
+  - Promotion-only: in a tag backfill `--min-age` is a usage error (exit 2) instead of a
+    silent no-op, and `--undo` rejects it with the other selection filters.
+  - The resolved cut-off is echoed in `--json` (`filters.min_age`), the operation log
+    (`session_start.min_age`) and the per-stream scan line (`newest is newer than <date>`).
+  - The publish time a candidate was judged on is now reported too: `published` in the
+    operation log's `candidate` event, `releases[].published` in `--json`, and the publish
+    date in the promotion listing.
+
+- `--curseforge-environment client|server|both` now works with `--set-version-type` as the
+  explicit opt-in for CurseForge files that have no environment tag and can therefore not
+  be updated at all. The scan listing and the operation log say `adds environment: …`;
+  the write adds exactly those tags and verification expects them. The default (`auto`,
+  `preserve`) still adds nothing, so a promotion never changes tags by the back door —
+  and CurseForge will not let a later `--undo` take the environment away. The confirmation
+  notice and `releases[].note` in `--json` say when this is about to happen.
+
+### Changed
+
+- The `--json` document's `filters` object gained `min_age` (the absolute cut-off, `null`
+  when unset), so tag-backfill documents gain one key as well. Release entries gained
+  `published` and `note`.
+
+### Fixed
+
+- CurseForge release-type writes were rejected with `Value 1 is not defined in enum`
+  (`releaseType`): the author `update-file` schema takes the channel **name**
+  (`release` / `beta` / `alpha`), while the file list returns the numeric form. Writes now
+  send the name; reading still maps the numbers.
+- A promotion on a CurseForge file that has no environment tag now explains the conflict
+  (it needs an environment, but adding one changes tags) instead of the tag-backfill
+  message about `--curseforge-environment`.
+
 ## [0.9.0] - 2026-12-11
 
 ### Added

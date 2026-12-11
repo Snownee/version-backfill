@@ -292,6 +292,39 @@ class PromoteArgumentTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("only upgrades are allowed", err)
 
+    def test_min_age_requires_the_release_type_mode(self) -> None:
+        # 补标签模式没有“最新发布”的概念，静默忽略等于让用户以为筛过了。
+        code, err = self._run(
+            [
+                "--platform",
+                "memory",
+                "--target",
+                "1.21.4",
+                "--source",
+                "1.21.3",
+                "--min-age",
+                "2mo",
+                "--lang",
+                "en",
+                "--no-log",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--min-age only applies", err)
+
+    def test_unparsable_min_age_exits_2(self) -> None:
+        code, err = self._run(self._argv("--min-age", "soon"))
+        self.assertEqual(code, 2)
+        self.assertIn("cannot parse", err)
+
+    def test_undo_rejects_min_age(self) -> None:
+        code, err = self._run(
+            ["--undo", "whatever.jsonl", "--min-age", "2mo", "--lang", "en"]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--undo cannot be combined", err)
+
     def test_undo_rejects_the_action_flag(self) -> None:
         code, err = self._run(
             ["--undo", "whatever.jsonl", "--set-version-type", "release", "--lang", "en"]

@@ -151,7 +151,8 @@ class PlatformAdapter(ABC):
                 candidate.project.id,
                 candidate.release.id,
                 str(candidate.payload.get(CHANNEL_FIELD) or ""),
-                tuple(candidate.revert.get("gameVersions") or ()),
+                candidate.expected_tag_ids
+                or tuple(candidate.revert.get("gameVersions") or ()),
             )
             return
         self.write_versions(candidate.project.id, candidate.release.id, candidate.payload)
@@ -181,21 +182,26 @@ class PlatformAdapter(ABC):
         )
 
     def verify_channel(self, candidate: Candidate) -> bool:
-        """改发布类型的读回校验：渠道是目标值，**并且**标签与写入前完全一致。
+        """改发布类型的读回校验：渠道是目标值，**并且**标签与计划完全一致。
 
-        这里不能用“包含”语义：改渠道时的 ``planned`` 就是 ``current``，子集检查会
-        无条件通过，等于没校验。标签必须**相等**——那正是“不修改 Minecraft 版本”
-        这条承诺的验收标准。
+        这里不能用“包含”语义：改渠道时的 ``planned`` 通常就是 ``current``，子集检查
+        会无条件通过，等于没校验。标签必须与计划**相等**——那正是“不修改 Minecraft
+        版本”这条承诺的验收标准。``planned`` 只有在显式要求补 environment 时才会多出
+        那几个标签，所以期望值取 ``planned``，而不是写入前的快照。
         """
         channel = str(candidate.payload.get(CHANNEL_FIELD) or "")
-        wanted = frozenset(candidate.release.current)
-        wanted_ids = tuple(candidate.revert.get("gameVersions") or ())
+        wanted = frozenset(candidate.planned or candidate.release.current)
+        wanted_ids = tuple(
+            candidate.expected_tag_ids or candidate.revert.get("gameVersions") or ()
+        )
 
         def predicate(state: ChannelState) -> bool:
             if state.channel != channel or state.tags != wanted:
                 return False
             if wanted_ids and state.tag_ids:
-                return tuple(state.tag_ids) == wanted_ids
+                # 按集合比：标签 ID 的排列不是语义，平台回写时可能重排（补 environment
+                # 尤其如此），逐个位置比较会制造假的校验失败。
+                return frozenset(state.tag_ids) == frozenset(wanted_ids)
             return True
 
         return self._poll_channel(candidate.project.id, candidate.release.id, predicate)
