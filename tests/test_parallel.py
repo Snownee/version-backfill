@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from tests.fakes import MemoryAdapter
 
@@ -158,6 +159,62 @@ class TwoPlatformsTests(unittest.TestCase):
             sorted(item["project"] for platform in document["platforms"] for item in platform["releases"]),
             ["Demo (memory)", "Demo (memory2)"],
         )
+
+    def test_scan_progress_names_the_project_being_read(self) -> None:
+        updates: list[tuple[str, str]] = []
+
+        class Board:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def update(self, key: str, text: str) -> None:
+                updates.append((key, text))
+
+            def write(self, text: str) -> None:
+                pass
+
+            def close(self) -> None:
+                updates.append(("closed", ""))
+
+        with mock.patch("version_backfill.cli.ProgressBoard", Board):
+            code, _, stderr = self._run(self._argv("--dry-run"))
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(
+            sorted({key for key, _ in updates if key != "closed"}),
+            ["memory", "memory2"],
+        )
+        self.assertIn(("closed", ""), updates)
+        # 每台平台各有一个项目：进度行里点名当前项目，并停在 1/1。
+        named = [text for _, text in updates if "1/1" in text]
+        self.assertEqual(len(named), 2)
+        self.assertTrue(any("Demo (memory)" in text for text in named))
+        self.assertTrue(any("Demo (memory2)" in text for text in named))
+
+    def test_write_progress_names_the_release_being_written(self) -> None:
+        updates: list[tuple[str, str]] = []
+        blocks: list[str] = []
+
+        class Board:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def update(self, key: str, text: str) -> None:
+                updates.append((key, text))
+
+            def write(self, text: str) -> None:
+                blocks.append(text)
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch("version_backfill.cli.ProgressBoard", Board):
+            code, _, stderr = self._run(self._argv("--yes"))
+        self.assertEqual(code, 0, stderr)
+        written = " ".join(text for _, text in updates)
+        self.assertIn("Demo (memory)", written)
+        self.assertIn("1.0", written)
+        # 结果块也是经这块板写出去的，项目名和版本名都在里面。
+        self.assertTrue(any("→ [Memory]" in text and "1.0" in text for text in blocks))
 
     def test_undo_restores_every_platform(self) -> None:
         # 先真正写两台，再用那次日志 --undo：两条还原各自在自己的线程里跑完。

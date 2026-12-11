@@ -499,11 +499,16 @@ write/read primitives, so a platform that can write and read back gets rollback 
 
 **Platforms run in parallel.** Each platform does its own `prepare()`, project listing,
 candidate scan, writes and `--undo` restores in its own thread, so a run waits for the
-slower platform rather than for both in turn. The phases are barriers — list every
-platform, validate the selection, scan, confirm, write — which is what keeps "a typo fails
-before anything is scanned" and "one confirmation covers the whole run" true. Shared output
-is serialised: the operation log locks per record, and the write phase prints one whole
-block per release, so two threads cannot interleave lines. The platform order in the
+slower platform rather than for both in turn. While the scan and the write run, each
+platform gets one progress line naming the item being worked on
+(`[CurseForge] 23/28 · Jade 🔍 · 3 candidate(s)`, `[CurseForge] writing 2/4 · Jade 🔍 /
+[Fabric 26.1.X] 26.1.11`), redrawn in place under a lock so the two threads cannot
+overwrite each other; per-release result blocks are printed through the same board, so they
+scroll above it instead of breaking the redraw. The line is only drawn on a real terminal,
+so pipes, CI and `--json` (where it goes to stderr like the rest of the human output) stay
+free of escape codes. The phases are barriers — list every platform, validate the
+selection, scan, confirm, write — which is what keeps "a typo fails before anything is
+scanned" and "one confirmation covers the whole run" true. The platform order in the
 listing, in `--json` and in the summary is unchanged, and a single `--platform` run stays
 on one thread.
 

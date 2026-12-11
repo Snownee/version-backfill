@@ -248,6 +248,18 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "[{title}] {selected} of {total} project(s) selected",
         "zh": "[{title}] 选中 {selected}/{total} 个项目",
     },
+    "progress.scan": {
+        "en": "[{title}] {done}/{total} · {project} · {candidates} candidate(s)",
+        "zh": "[{title}] {done}/{total} · {project} · 候选 {candidates}",
+    },
+    "progress.write": {
+        "en": "[{title}] writing {done}/{total} · {label}",
+        "zh": "[{title}] 写入 {done}/{total} · {label}",
+    },
+    "progress.undo": {
+        "en": "[{title}] restoring {done}/{total} · {label}",
+        "zh": "[{title}] 还原 {done}/{total} · {label}",
+    },
     "project.skipped": {
         "en": "[{title}] {project} skipped: {error}",
         "zh": "[{title}] {project} 跳过：{error}",

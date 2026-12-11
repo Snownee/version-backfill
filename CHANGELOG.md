@@ -11,6 +11,27 @@ it.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-11
+
+### Added
+
+- A live progress line per platform while the scan and the write run, naming the item
+  being worked on: `[CurseForge] 15/28 · Jade 🔍 · 3 candidate(s)` while reading, and
+  `[CurseForge] writing 2/4 · Jade 🔍 / [Fabric 26.1.X] 26.1.11` (or `restoring …` for
+  `--undo`) while updating. The write line exists because the result block can only be
+  printed once the release is done — on CurseForge that is several seconds of verification.
+  - The line is redrawn in place under a lock, because the platforms run in different
+    threads and a shared cursor has to be moved back before the whole block is repainted.
+    Per-release result blocks are printed through the same board, which clears it, writes
+    the block above it and repaints, so the log stays readable while the board is live.
+  - Only drawn on a real terminal: when stdout is a pipe, a log file or a CI capture, the
+    board prints plain text only, so no escape codes end up in those streams. On Windows
+    the console's virtual-terminal processing is enabled first (best effort); if that fails
+    the board stays plain. Long lines are truncated by display width, since a wrapped line
+    would make the block's line count wrong.
+  - With `--json` the progress goes to stderr with the rest of the human-readable output;
+    it is cleared before the scan summary is printed, so the listing reads as before.
+
 ## [0.11.0] - 2026-12-11
 
 ### Changed

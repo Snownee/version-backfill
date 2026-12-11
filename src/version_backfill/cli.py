@@ -9,7 +9,6 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from threading import Lock
 
 from ._version import __version__
 from .audit import AuditLog, default_log_path
@@ -23,6 +22,7 @@ from .platforms import (
     available,
     get_platform,
 )
+from .progress import ProgressBoard
 from .promotion import (
     SKIP_ALREADY_TARGET,
     SKIP_OTHER_CHANNEL,
@@ -58,16 +58,6 @@ def _configure_stdio() -> None:
             stream.reconfigure(errors="replace")
         except (AttributeError, ValueError):
             pass
-
-
-#: 每个平台一个线程：终端输出要整块写出，否则两个平台的进度行会互相插进去。
-_PRINT_LOCK = Lock()
-
-
-def _print_block(text: str) -> None:
-    """一次写出整段输出；配合锁，并行写入时不会把两条记录拼在一起。"""
-    with _PRINT_LOCK:
-        print(text, flush=True)
 
 
 def _per_platform(tasks):
@@ -519,12 +509,29 @@ def _check_selection(
         report.warn(message)
 
 
-def _scan_platform(adapter, query: Query, projects):
-    """在一个平台上逐个被选中的项目找候选；单条失败只记录，不中断整台平台。"""
+def _scan_platform(adapter, query: Query, projects, progress: ProgressBoard | None = None):
+    """在一个平台上逐个被选中的项目找候选；单条失败只记录，不中断整台平台。
+
+    ``progress`` 在读取每个项目之前更新这台平台的那一行：几十个项目的扫描是整条命令
+    里最安静的一段，没有项目名就跟卡住了一样。
+    """
     candidates: list[Candidate] = []
     scans: list[Scan] = []
     errors: list[tuple[str, str, str]] = []
-    for project in projects:
+    total = len(projects)
+    for index, project in enumerate(projects, 1):
+        if progress is not None:
+            progress.update(
+                adapter.key,
+                t(
+                    "progress.scan",
+                    title=adapter.title,
+                    done=index,
+                    total=total,
+                    project=project.title,
+                    candidates=len(candidates),
+                ),
+            )
         try:
             if query.target_channel:
                 found, scan = adapter.channel_candidates(project, query)
@@ -593,14 +600,19 @@ def _collect(
             )
         work.append((adapter, scoped, projects, selected))
 
-    scanned = _per_platform(
-        [
-            lambda adapter=adapter, scoped=scoped, selected=selected: _scan_platform(
-                adapter, scoped, selected
-            )
-            for adapter, scoped, _, selected in work
-        ]
-    )
+    # 扫描是最安静的一段：每台平台一行原地刷新的进度，让“还在跑”看得见。
+    progress = ProgressBoard()
+    try:
+        scanned = _per_platform(
+            [
+                lambda adapter=adapter, scoped=scoped, selected=selected: _scan_platform(
+                    adapter, scoped, selected, progress
+                )
+                for adapter, scoped, _, selected in work
+            ]
+        )
+    finally:
+        progress.close()
 
     plans = []
     for (adapter, scoped, projects, selected), (found, error) in zip(work, scanned):
@@ -1038,18 +1050,35 @@ def _apply_release(adapter, candidate, item, audit: AuditLog, lines: list[str]) 
 
 
 def _apply_platform(
-    adapter: PlatformAdapter, candidates, audit: AuditLog, report: Report
+    adapter: PlatformAdapter,
+    candidates,
+    audit: AuditLog,
+    report: Report,
+    progress: ProgressBoard,
 ) -> tuple[int, int]:
     """一台平台上的全部写入；每条的结果整块打印，两个线程的输出才不会混行。"""
     success = 0
     failed = 0
-    for candidate in candidates:
+    total = len(candidates)
+    for index, candidate in enumerate(candidates, 1):
+        # 先把“正在写哪一条”放进进度行：CurseForge 的校验要等好几秒，结果行是事后才有的。
+        progress.update(
+            adapter.key,
+            t(
+                "progress.write",
+                title=adapter.title,
+                done=index,
+                total=total,
+                label=f"{candidate.project.title} / {candidate.release.label}",
+            ),
+        )
         item = report.release(adapter.key, candidate.release.id)
         lines = [
             f"\n→ [{adapter.title}] {candidate.project.title} / {candidate.release.label}"
         ]
         result = _apply_release(adapter, candidate, item, audit, lines)
-        _print_block("\n".join(lines))
+        # 结果行写在进度块下面；板会先收起来、写完再画回来。
+        progress.write("\n".join(lines))
         if result in ("success", "submitted"):
             success += 1
         elif result in ("error", "verification_failed"):
@@ -1060,14 +1089,18 @@ def _apply_platform(
 
 def _apply(plans, audit: AuditLog, report: Report) -> int:
     """逐条写入并读回校验；每个平台在自己的线程里推进。"""
-    results = _per_platform(
-        [
-            lambda adapter=adapter, candidates=candidates: _apply_platform(
-                adapter, candidates, audit, report
-            )
-            for adapter, _, candidates in plans
-        ]
-    )
+    progress = ProgressBoard()
+    try:
+        results = _per_platform(
+            [
+                lambda adapter=adapter, candidates=candidates: _apply_platform(
+                    adapter, candidates, audit, report, progress
+                )
+                for adapter, _, candidates in plans
+            ]
+        )
+    finally:
+        progress.close()
     stats: list[tuple[str, int, int]] = []
     for (adapter, _, _), (value, error) in zip(plans, results):
         if error is not None:
@@ -1274,19 +1307,35 @@ def _undo_release(adapter, plan: "_UndoPlan", item, audit: AuditLog, lines: list
 
 
 def _apply_undo_platform(
-    adapter: PlatformAdapter, plans: list["_UndoPlan"], audit: AuditLog, report: Report
+    adapter: PlatformAdapter,
+    plans: list["_UndoPlan"],
+    audit: AuditLog,
+    report: Report,
+    progress: ProgressBoard,
 ) -> tuple[int, int]:
     """一台平台上的全部还原；每条的结果整块打印，两个线程的输出才不会混行。"""
     success = 0
     failed = 0
-    for plan in plans:
+    total = len(plans)
+    for index, plan in enumerate(plans, 1):
         event = plan.event
         release_id = str(event.get("release_id") or "")
+        # 和写入一样：先把“正在还原哪一条”放进进度行，再去做要等几秒的读回校验。
+        progress.update(
+            adapter.key,
+            t(
+                "progress.undo",
+                title=adapter.title,
+                done=index,
+                total=total,
+                label=_release_label(event),
+            ),
+        )
         item = report.release(adapter.key, release_id)
         item.field = plan.field
         lines = [t("undo.applying", title=adapter.title, release=_release_label(event))]
         result = _undo_release(adapter, plan, item, audit, lines)
-        _print_block("\n".join(lines))
+        progress.write("\n".join(lines))
         if result in ("success", "submitted"):
             success += 1
         elif result in ("error", "verification_failed"):
@@ -1305,14 +1354,18 @@ def _apply_undo(plans: list[_UndoPlan], audit: AuditLog, report: Report) -> int:
             grouped[plan.adapter.key] = []
         grouped[plan.adapter.key].append(plan)
 
-    results = _per_platform(
-        [
-            lambda adapter=adapter: _apply_undo_platform(
-                adapter, grouped[adapter.key], audit, report
-            )
-            for adapter in order
-        ]
-    )
+    progress = ProgressBoard()
+    try:
+        results = _per_platform(
+            [
+                lambda adapter=adapter: _apply_undo_platform(
+                    adapter, grouped[adapter.key], audit, report, progress
+                )
+                for adapter in order
+            ]
+        )
+    finally:
+        progress.close()
 
     stats: list[tuple[str, int, int]] = []
     for adapter, (value, error) in zip(order, results):
