@@ -11,6 +11,26 @@ it.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-11
+
+### Changed
+
+- The two platforms now work **in parallel**: each one runs its `prepare()`, project
+  listing, candidate scan, writes and `--undo` restores in its own thread, so a run waits
+  for the slower platform instead of their sum. The phases stay barriers (list everything,
+  then validate the selection, then scan, then ask, then write), because the selection
+  check must still fail before a candidate is scanned and the confirmation must cover the
+  whole run.
+- Shared sinks are serialised instead of racing: the operation log takes a lock per
+  record, and the write phase prints one whole block per release under a lock, so two
+  platforms cannot interleave lines or half-written JSON. Results, `--json` and the
+  platform order in the summary are still deterministic (the platform list keeps its
+  registry order); only the progress blocks of the write phase may interleave.
+- A platform that fails on its own (prepare, listing, or an unexpected scan error) is
+  reported and skipped; the other platform still finishes, as before.
+- A single `--platform` run is unchanged: with one task the work runs on the calling
+  thread, without a pool.
+
 ## [0.10.0] - 2026-12-11
 
 ### Added

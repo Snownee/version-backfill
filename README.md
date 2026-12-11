@@ -497,6 +497,16 @@ the target and source versions, and the target channel in promotion mode. `apply
 verification and `--undo` are built on the two
 write/read primitives, so a platform that can write and read back gets rollback for free.
 
+**Platforms run in parallel.** Each platform does its own `prepare()`, project listing,
+candidate scan, writes and `--undo` restores in its own thread, so a run waits for the
+slower platform rather than for both in turn. The phases are barriers — list every
+platform, validate the selection, scan, confirm, write — which is what keeps "a typo fails
+before anything is scanned" and "one confirmation covers the whole run" true. Shared output
+is serialised: the operation log locks per record, and the write phase prints one whole
+block per release, so two threads cannot interleave lines. The platform order in the
+listing, in `--json` and in the summary is unchanged, and a single `--platform` run stays
+on one thread.
+
 ## Caveats
 
 - If a target version does not exist on a platform's version catalog, it is reported and

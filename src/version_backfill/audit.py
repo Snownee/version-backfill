@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 from datetime import datetime
 
 from .i18n import t
@@ -18,6 +19,8 @@ class AuditLog:
         self.path = path
         self.enabled = bool(enabled and path)
         self._fh = None
+        # 平台在各自的线程里写入：不加锁两条记录会交错，日志就不再是逐行 JSON。
+        self._lock = threading.Lock()
         if not self.enabled:
             return
         try:
@@ -37,12 +40,17 @@ class AuditLog:
             "event": name,
         }
         record.update(fields)
-        try:
-            self._fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
-            self._fh.flush()
-        except (OSError, ValueError) as exc:
-            print(t("audit.write_failed", error=exc), file=sys.stderr)
-            self.enabled = False
+        with self._lock:
+            if not self.enabled or self._fh is None:
+                return
+            try:
+                self._fh.write(
+                    json.dumps(record, ensure_ascii=False, default=str) + "\n"
+                )
+                self._fh.flush()
+            except (OSError, ValueError) as exc:
+                print(t("audit.write_failed", error=exc), file=sys.stderr)
+                self.enabled = False
 
     def close(self) -> None:
         if self._fh is not None:

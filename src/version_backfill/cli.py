@@ -6,8 +6,10 @@ import argparse
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from threading import Lock
 
 from ._version import __version__
 from .audit import AuditLog, default_log_path
@@ -56,6 +58,36 @@ def _configure_stdio() -> None:
             stream.reconfigure(errors="replace")
         except (AttributeError, ValueError):
             pass
+
+
+#: 每个平台一个线程：终端输出要整块写出，否则两个平台的进度行会互相插进去。
+_PRINT_LOCK = Lock()
+
+
+def _print_block(text: str) -> None:
+    """一次写出整段输出；配合锁，并行写入时不会把两条记录拼在一起。"""
+    with _PRINT_LOCK:
+        print(text, flush=True)
+
+
+def _per_platform(tasks):
+    """每个平台一个线程跑自己的活儿，按输入顺序收回 ``(结果, 异常)``。
+
+    单平台时原地执行：多一个线程只会给测试和实际运行增加调度噪音，结果完全一样。
+    线程里不打印、不写日志——共享状态（``report``、``audit``、stdout）留给主线程按
+    固定顺序处理，输出才不会随线程赛跑而变；写入阶段是例外，那里整块加锁打印。
+    """
+
+    def run(task):
+        try:
+            return task(), None
+        except Exception as exc:  # 收集起来交给主线程报，线程里不打印
+            return None, exc
+
+    if len(tasks) <= 1:
+        return [run(task) for task in tasks]
+    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        return list(pool.map(run, tasks))
 
 
 def _prescan_language(argv: list[str]) -> str | None:
@@ -334,19 +366,20 @@ def _selection(args: argparse.Namespace) -> list[str]:
 def _build_adapters(
     args: argparse.Namespace, audit: AuditLog, report: Report
 ) -> list[PlatformAdapter]:
-    adapters: list[PlatformAdapter] = []
-    for key in _selection(args):
-        adapter = get_platform(key)(args)
+    adapters = [get_platform(key)(args) for key in _selection(args)]
+    # prepare() 也要发请求（Modrinth 的 /user、CurseForge 的版本表），平台之间互不依赖，
+    # 所以各自在自己的线程里做；结果仍按平台顺序汇报。
+    results = _per_platform([lambda adapter=adapter: adapter.prepare() for adapter in adapters])
+    built: list[PlatformAdapter] = []
+    for adapter, (label, error) in zip(adapters, results):
         entry = report.platform(adapter.key, adapter.title)
-        try:
-            label = adapter.prepare()
-        except Exception as exc:
-            message = _describe_error(exc)
-            entry.status = "unavailable" if args.platform == key else "skipped"
+        if error is not None:
+            message = _describe_error(error)
+            entry.status = "unavailable" if args.platform == adapter.key else "skipped"
             entry.error = message
             report.warn(f"{adapter.title}: {message}")
             audit.event("platform_skip", platform=adapter.key, error=message)
-            if args.platform == key:
+            if args.platform == adapter.key:
                 print(
                     t("platform.init_failed", title=adapter.title, error=message),
                     file=sys.stderr,
@@ -362,8 +395,8 @@ def _build_adapters(
         entry.account = label
         audit.event("platform_ready", platform=adapter.key, account=label)
         print(t("platform.account", title=adapter.title, account=label))
-        adapters.append(adapter)
-    return adapters
+        built.append(adapter)
+    return built
 
 
 def _channel_capable(
@@ -486,6 +519,24 @@ def _check_selection(
         report.warn(message)
 
 
+def _scan_platform(adapter, query: Query, projects):
+    """在一个平台上逐个被选中的项目找候选；单条失败只记录，不中断整台平台。"""
+    candidates: list[Candidate] = []
+    scans: list[Scan] = []
+    errors: list[tuple[str, str, str]] = []
+    for project in projects:
+        try:
+            if query.target_channel:
+                found, scan = adapter.channel_candidates(project, query)
+                candidates.extend(found)
+                scans.append(scan)
+            else:
+                candidates.extend(adapter.candidates(project, query))
+        except Exception as exc:
+            errors.append((project.id, project.title, _describe_error(exc)))
+    return candidates, scans, errors
+
+
 def _collect(
     entries,
     query: Query,
@@ -496,16 +547,21 @@ def _collect(
     """先列出各平台的项目并按选择过滤，再逐个项目找候选。
 
     分两步是必要的：``--project`` 打错字必须在写任何东西之前报错，而“有没有匹配到”
-    要等所有平台的项目列表都回来才知道。
+    要等所有平台的项目列表都回来才知道。每一步都在各平台自己的线程里跑：请求是延迟
+    瓶颈，并行之后一次双平台扫描只等“较慢的那一台”，而不是两台相加。
     """
+    pairs = [
+        (adapter, replace(query, targets=tuple(known))) for adapter, known in entries
+    ]
+
     listed = []
-    for adapter, known in entries:
-        scoped = replace(query, targets=tuple(known))
+    results = _per_platform(
+        [lambda adapter=adapter: adapter.projects() for adapter, _ in pairs]
+    )
+    for (adapter, scoped), (projects, error) in zip(pairs, results):
         entry = report.platform(adapter.key, adapter.title)
-        try:
-            projects = adapter.projects()
-        except Exception as exc:
-            message = _describe_error(exc)
+        if error is not None:
+            message = _describe_error(error)
             audit.event(
                 "platform_error", platform=adapter.key, stage="projects", error=message
             )
@@ -523,7 +579,7 @@ def _collect(
 
     _check_selection(selection, listed, {adapter.key for adapter, _ in entries}, report)
 
-    plans = []
+    work = []
     for adapter, scoped, projects in listed:
         selected = selection.apply(projects)
         if selection:
@@ -535,35 +591,52 @@ def _collect(
                     total=len(projects),
                 )
             )
-        candidates: list[Candidate] = []
-        scans: list[Scan] = []
-        for project in selected:
-            try:
-                if scoped.target_channel:
-                    found, scan = adapter.channel_candidates(project, scoped)
-                    candidates.extend(found)
-                    scans.append(scan)
-                else:
-                    candidates.extend(adapter.candidates(project, scoped))
-            except Exception as exc:
-                message = _describe_error(exc)
-                audit.event(
-                    "project_error",
-                    platform=adapter.key,
-                    project_id=project.id,
-                    project=project.title,
+        work.append((adapter, scoped, projects, selected))
+
+    scanned = _per_platform(
+        [
+            lambda adapter=adapter, scoped=scoped, selected=selected: _scan_platform(
+                adapter, scoped, selected
+            )
+            for adapter, scoped, _, selected in work
+        ]
+    )
+
+    plans = []
+    for (adapter, scoped, projects, selected), (found, error) in zip(work, scanned):
+        if error is not None:
+            # 单条项目的失败已经收进 errors；走到这里说明是更外面的意外，同样只影响
+            # 这一台平台：记下来、照样给它一条空计划，后面的统计才不会错位。
+            message = _describe_error(error)
+            audit.event(
+                "platform_error", platform=adapter.key, stage="scan", error=message
+            )
+            report.warn(f"{adapter.title}: {message}")
+            print(
+                t("platform.projects_failed", title=adapter.title, error=message),
+                file=sys.stderr,
+            )
+            plans.append((adapter, len(selected), []))
+            continue
+        candidates, scans, errors = found
+        for project_id, project_title, message in errors:
+            audit.event(
+                "project_error",
+                platform=adapter.key,
+                project_id=project_id,
+                project=project_title,
+                error=message,
+            )
+            report.warn(message)
+            print(
+                t(
+                    "project.skipped",
+                    title=adapter.title,
+                    project=project_title,
                     error=message,
-                )
-                report.warn(message)
-                print(
-                    t(
-                        "project.skipped",
-                        title=adapter.title,
-                        project=project.title,
-                        error=message,
-                    ),
-                    file=sys.stderr,
-                )
+                ),
+                file=sys.stderr,
+            )
         if scans:
             # 扫描明细要汇总并打出来：0 条候选时，“扫了 40 个项目”和“扫了 40 个
             # 项目但全是 release”是完全不同的两件事，用户必须能分清。
@@ -839,139 +912,172 @@ def _truncate(plans, limit: int):
     return kept, dropped
 
 
-def _apply(plans, audit: AuditLog, report: Report) -> int:
-    stats: list[tuple[str, int, int]] = []
-    for adapter, _, candidates in plans:
-        success = 0
-        failed = 0
-        for candidate in candidates:
-            item = report.release(adapter.key, candidate.release.id)
-            print(f"\n→ [{adapter.title}] {candidate.project.title} / {candidate.release.label}")
-            # 写入前复查：扫描到开始写之间可能有人发了新文件或改了标签。复查失败
-            # 时不写——拿旧快照回写正是会把别人改动盖掉的那种事故。
-            try:
-                reason = adapter.preflight(candidate)
-            except Exception as exc:
-                failed += 1
-                message = _describe_error(exc)
-                item.result = "error"
-                item.error = message
-                print(t("apply.failed", error=message))
-                audit.event(
-                    "apply_result",
-                    platform=adapter.key,
-                    project_id=candidate.project.id,
-                    release_id=candidate.release.id,
-                    result="error",
-                    error=message,
-                )
-                continue
-            if reason:
-                item.result = "skipped"
-                item.reason = reason
-                audit.event(
-                    "apply_result",
-                    platform=adapter.key,
-                    project_id=candidate.project.id,
-                    release_id=candidate.release.id,
-                    result="skipped",
-                    reason=reason,
-                )
-                print(
-                    t(
-                        "apply.skipped_before_write",
-                        reason=_skip_label(
-                            reason,
-                            str(candidate.payload.get(CHANNEL_FIELD) or ""),
-                        ),
-                    )
-                )
-                continue
-            audit.event(
-                "apply_start",
-                platform=adapter.key,
-                project_id=candidate.project.id,
-                release_id=candidate.release.id,
-                payload=dict(candidate.payload),
-            )
-            try:
-                adapter.apply(candidate)
-            except Exception as exc:
-                # 单个 release 的意外错误（例如上游返回的结构变了）不应中断整批；
-                # 记下来、继续处理下一条，最后统一汇报。
-                failed += 1
-                message = _describe_error(exc)
-                item.result = "error"
-                item.error = message
-                print(t("apply.failed", error=message))
-                audit.event(
-                    "apply_result",
-                    platform=adapter.key,
-                    project_id=candidate.project.id,
-                    release_id=candidate.release.id,
-                    result="error",
-                    error=message,
-                )
-                continue
-            try:
-                verified = adapter.verify(candidate)
-            except Exception as exc:  # 读回失败不应掩盖写入结果
-                message = _describe_error(exc)
-                print(t("apply.verify_error", error=message))
-                item.error = message
-                verified = None
-            if verified:
-                success += 1
-                item.result = "success"
-                item.verified = True
-                if candidate.field == CHANNEL_FIELD:
-                    print(
-                        t(
-                            "apply.success_channel",
-                            channel=str(candidate.payload.get(CHANNEL_FIELD) or ""),
-                        )
-                    )
-                else:
-                    print(t("apply.success", planned=", ".join(candidate.planned)))
-                audit.event(
-                    "apply_result",
-                    platform=adapter.key,
-                    project_id=candidate.project.id,
-                    release_id=candidate.release.id,
-                    result="success",
-                    verified=True,
-                    planned=list(candidate.planned),
-                )
-            elif verified is False:
-                failed += 1
-                item.result = "verification_failed"
-                item.verified = False
-                print(t("apply.verify_pending"))
-                audit.event(
-                    "apply_result",
-                    platform=adapter.key,
-                    project_id=candidate.project.id,
-                    release_id=candidate.release.id,
-                    result="verification_failed",
-                    verified=False,
-                    planned=list(candidate.planned),
-                )
-            else:
-                success += 1
-                item.result = "submitted"
-                audit.event(
-                    "apply_result",
-                    platform=adapter.key,
-                    project_id=candidate.project.id,
-                    release_id=candidate.release.id,
-                    result="submitted",
-                    verified=None,
-                    planned=list(candidate.planned),
-                )
-        stats.append((adapter.title, success, failed))
+def _apply_release(adapter, candidate, item, audit: AuditLog, lines: list[str]) -> str:
+    """写一条并读回校验；结果写进 ``item``，要打印的内容追加到 ``lines``。
+
+    返回 ``success`` / ``submitted`` / ``skipped`` / ``error`` / ``verification_failed``。
+    ``lines`` 由调用方整块打印：两个平台在各自线程里写，逐行打印会互相插进去。
+    """
+    # 写入前复查：扫描到开始写之间可能有人发了新文件或改了标签。复查失败
+    # 时不写——拿旧快照回写正是会把别人改动盖掉的那种事故。
+    try:
+        reason = adapter.preflight(candidate)
+    except Exception as exc:
+        message = _describe_error(exc)
+        item.result = "error"
+        item.error = message
+        lines.append(t("apply.failed", error=message))
         audit.event(
-            "platform_stats", platform=adapter.key, success=success, failed=failed
+            "apply_result",
+            platform=adapter.key,
+            project_id=candidate.project.id,
+            release_id=candidate.release.id,
+            result="error",
+            error=message,
         )
+        return "error"
+    if reason:
+        item.result = "skipped"
+        item.reason = reason
+        audit.event(
+            "apply_result",
+            platform=adapter.key,
+            project_id=candidate.project.id,
+            release_id=candidate.release.id,
+            result="skipped",
+            reason=reason,
+        )
+        lines.append(
+            t(
+                "apply.skipped_before_write",
+                reason=_skip_label(
+                    reason, str(candidate.payload.get(CHANNEL_FIELD) or "")
+                ),
+            )
+        )
+        return "skipped"
+    audit.event(
+        "apply_start",
+        platform=adapter.key,
+        project_id=candidate.project.id,
+        release_id=candidate.release.id,
+        payload=dict(candidate.payload),
+    )
+    try:
+        adapter.apply(candidate)
+    except Exception as exc:
+        # 单个 release 的意外错误（例如上游返回的结构变了）不应中断整批；
+        # 记下来、继续处理下一条，最后统一汇报。
+        message = _describe_error(exc)
+        item.result = "error"
+        item.error = message
+        lines.append(t("apply.failed", error=message))
+        audit.event(
+            "apply_result",
+            platform=adapter.key,
+            project_id=candidate.project.id,
+            release_id=candidate.release.id,
+            result="error",
+            error=message,
+        )
+        return "error"
+    try:
+        verified = adapter.verify(candidate)
+    except Exception as exc:  # 读回失败不应掩盖写入结果
+        message = _describe_error(exc)
+        lines.append(t("apply.verify_error", error=message))
+        item.error = message
+        verified = None
+    if verified:
+        item.result = "success"
+        item.verified = True
+        if candidate.field == CHANNEL_FIELD:
+            lines.append(
+                t(
+                    "apply.success_channel",
+                    channel=str(candidate.payload.get(CHANNEL_FIELD) or ""),
+                )
+            )
+        else:
+            lines.append(t("apply.success", planned=", ".join(candidate.planned)))
+        audit.event(
+            "apply_result",
+            platform=adapter.key,
+            project_id=candidate.project.id,
+            release_id=candidate.release.id,
+            result="success",
+            verified=True,
+            planned=list(candidate.planned),
+        )
+        return "success"
+    if verified is False:
+        item.result = "verification_failed"
+        item.verified = False
+        lines.append(t("apply.verify_pending"))
+        audit.event(
+            "apply_result",
+            platform=adapter.key,
+            project_id=candidate.project.id,
+            release_id=candidate.release.id,
+            result="verification_failed",
+            verified=False,
+            planned=list(candidate.planned),
+        )
+        return "verification_failed"
+    item.result = "submitted"
+    audit.event(
+        "apply_result",
+        platform=adapter.key,
+        project_id=candidate.project.id,
+        release_id=candidate.release.id,
+        result="submitted",
+        verified=None,
+        planned=list(candidate.planned),
+    )
+    return "submitted"
+
+
+def _apply_platform(
+    adapter: PlatformAdapter, candidates, audit: AuditLog, report: Report
+) -> tuple[int, int]:
+    """一台平台上的全部写入；每条的结果整块打印，两个线程的输出才不会混行。"""
+    success = 0
+    failed = 0
+    for candidate in candidates:
+        item = report.release(adapter.key, candidate.release.id)
+        lines = [
+            f"\n→ [{adapter.title}] {candidate.project.title} / {candidate.release.label}"
+        ]
+        result = _apply_release(adapter, candidate, item, audit, lines)
+        _print_block("\n".join(lines))
+        if result in ("success", "submitted"):
+            success += 1
+        elif result in ("error", "verification_failed"):
+            failed += 1
+    audit.event("platform_stats", platform=adapter.key, success=success, failed=failed)
+    return success, failed
+
+
+def _apply(plans, audit: AuditLog, report: Report) -> int:
+    """逐条写入并读回校验；每个平台在自己的线程里推进。"""
+    results = _per_platform(
+        [
+            lambda adapter=adapter, candidates=candidates: _apply_platform(
+                adapter, candidates, audit, report
+            )
+            for adapter, _, candidates in plans
+        ]
+    )
+    stats: list[tuple[str, int, int]] = []
+    for (adapter, _, _), (value, error) in zip(plans, results):
+        if error is not None:
+            message = _describe_error(error)
+            audit.event("error", platform=adapter.key, error=message)
+            print(f"[{adapter.title}] {message}", file=sys.stderr)
+            stats.append((adapter.title, 0, 1))
+            continue
+        success, failed = value
+        stats.append((adapter.title, success, failed))
 
     print(
         t(
@@ -1069,117 +1175,155 @@ def _preview_undo(plans: list[_UndoPlan]) -> None:
         print(f"  [{plan.adapter.title}] {release}  {payload}")
 
 
-def _apply_undo(plans: list[_UndoPlan], audit: AuditLog, report: Report) -> int:
-    order: list[PlatformAdapter] = []
+def _undo_release(adapter, plan: "_UndoPlan", item, audit: AuditLog, lines: list[str]) -> str:
+    """还原一条并读回校验；结果写进 ``item``，要打印的内容追加到 ``lines``。
+
+    返回 ``success`` / ``submitted`` / ``verification_failed`` / ``error``。
+    """
+    event = plan.event
+    project_id = str(event.get("project_id") or "")
+    release_id = str(event.get("release_id") or "")
+    audit.event(
+        "undo_start",
+        platform=adapter.key,
+        project_id=project_id,
+        release_id=release_id,
+        payload=dict(plan.restore),
+    )
+    try:
+        adapter.apply_restore(project_id, release_id, plan.field, plan.restore)
+    except Exception as exc:
+        message = _describe_error(exc)
+        item.result = "error"
+        item.error = message
+        lines.append(t("apply.failed", error=message))
+        audit.event(
+            "undo_result",
+            platform=adapter.key,
+            project_id=project_id,
+            release_id=release_id,
+            result="error",
+            error=message,
+        )
+        return "error"
+    try:
+        if plan.field == CHANNEL_FIELD:
+            verified = adapter.restored_channel(
+                project_id,
+                release_id,
+                str(plan.restore.get(CHANNEL_FIELD) or ""),
+                plan.expected,
+                plan.hints,
+            )
+        else:
+            verified = adapter.restored(
+                project_id, release_id, plan.expected, plan.hints
+            )
+    except Exception as exc:  # 读回失败不应掩盖写入结果
+        message = _describe_error(exc)
+        lines.append(t("apply.verify_error", error=message))
+        item.error = message
+        verified = None
+    if verified:
+        item.result = "success"
+        item.verified = True
+        if plan.field == CHANNEL_FIELD:
+            lines.append(
+                t(
+                    "undo.success_channel",
+                    channel=str(plan.restore.get(CHANNEL_FIELD) or ""),
+                )
+            )
+        else:
+            lines.append(t("undo.success", tags=join(plan.expected)))
+        audit.event(
+            "undo_result",
+            platform=adapter.key,
+            project_id=project_id,
+            release_id=release_id,
+            result="success",
+            verified=True,
+            restored=list(plan.expected),
+        )
+        return "success"
+    if verified is False:
+        item.result = "verification_failed"
+        item.verified = False
+        lines.append(t("apply.verify_pending"))
+        audit.event(
+            "undo_result",
+            platform=adapter.key,
+            project_id=project_id,
+            release_id=release_id,
+            result="verification_failed",
+            verified=False,
+            restored=list(plan.expected),
+        )
+        return "verification_failed"
+    item.result = "submitted"
+    audit.event(
+        "undo_result",
+        platform=adapter.key,
+        project_id=project_id,
+        release_id=release_id,
+        result="submitted",
+        verified=None,
+        restored=list(plan.expected),
+    )
+    return "submitted"
+
+
+def _apply_undo_platform(
+    adapter: PlatformAdapter, plans: list["_UndoPlan"], audit: AuditLog, report: Report
+) -> tuple[int, int]:
+    """一台平台上的全部还原；每条的结果整块打印，两个线程的输出才不会混行。"""
+    success = 0
+    failed = 0
     for plan in plans:
-        if not any(plan.adapter is adapter for adapter in order):
+        event = plan.event
+        release_id = str(event.get("release_id") or "")
+        item = report.release(adapter.key, release_id)
+        item.field = plan.field
+        lines = [t("undo.applying", title=adapter.title, release=_release_label(event))]
+        result = _undo_release(adapter, plan, item, audit, lines)
+        _print_block("\n".join(lines))
+        if result in ("success", "submitted"):
+            success += 1
+        elif result in ("error", "verification_failed"):
+            failed += 1
+    audit.event("platform_stats", platform=adapter.key, success=success, failed=failed)
+    return success, failed
+
+
+def _apply_undo(plans: list[_UndoPlan], audit: AuditLog, report: Report) -> int:
+    """逐条还原并读回校验；每个平台在自己的线程里推进。"""
+    order: list[PlatformAdapter] = []
+    grouped: dict[str, list[_UndoPlan]] = {}
+    for plan in plans:
+        if plan.adapter.key not in grouped:
             order.append(plan.adapter)
+            grouped[plan.adapter.key] = []
+        grouped[plan.adapter.key].append(plan)
+
+    results = _per_platform(
+        [
+            lambda adapter=adapter: _apply_undo_platform(
+                adapter, grouped[adapter.key], audit, report
+            )
+            for adapter in order
+        ]
+    )
 
     stats: list[tuple[str, int, int]] = []
-    for adapter in order:
-        success = 0
-        failed = 0
-        for plan in [item for item in plans if item.adapter is adapter]:
-            event = plan.event
-            project_id = str(event.get("project_id") or "")
-            release_id = str(event.get("release_id") or "")
-            item = report.release(adapter.key, release_id)
-            item.field = plan.field
-            print(t("undo.applying", title=adapter.title, release=_release_label(event)))
-            audit.event(
-                "undo_start",
-                platform=adapter.key,
-                project_id=project_id,
-                release_id=release_id,
-                payload=dict(plan.restore),
-            )
-            try:
-                adapter.apply_restore(project_id, release_id, plan.field, plan.restore)
-            except Exception as exc:
-                failed += 1
-                message = _describe_error(exc)
-                item.result = "error"
-                item.error = message
-                print(t("apply.failed", error=message))
-                audit.event(
-                    "undo_result",
-                    platform=adapter.key,
-                    project_id=project_id,
-                    release_id=release_id,
-                    result="error",
-                    error=message,
-                )
-                continue
-            try:
-                if plan.field == CHANNEL_FIELD:
-                    verified = adapter.restored_channel(
-                        project_id,
-                        release_id,
-                        str(plan.restore.get(CHANNEL_FIELD) or ""),
-                        plan.expected,
-                        plan.hints,
-                    )
-                else:
-                    verified = adapter.restored(
-                        project_id, release_id, plan.expected, plan.hints
-                    )
-            except Exception as exc:  # 读回失败不应掩盖写入结果
-                message = _describe_error(exc)
-                print(t("apply.verify_error", error=message))
-                item.error = message
-                verified = None
-            if verified:
-                success += 1
-                item.result = "success"
-                item.verified = True
-                if plan.field == CHANNEL_FIELD:
-                    print(
-                        t(
-                            "undo.success_channel",
-                            channel=str(plan.restore.get(CHANNEL_FIELD) or ""),
-                        )
-                    )
-                else:
-                    print(t("undo.success", tags=join(plan.expected)))
-                audit.event(
-                    "undo_result",
-                    platform=adapter.key,
-                    project_id=project_id,
-                    release_id=release_id,
-                    result="success",
-                    verified=True,
-                    restored=list(plan.expected),
-                )
-            elif verified is False:
-                failed += 1
-                item.result = "verification_failed"
-                item.verified = False
-                print(t("apply.verify_pending"))
-                audit.event(
-                    "undo_result",
-                    platform=adapter.key,
-                    project_id=project_id,
-                    release_id=release_id,
-                    result="verification_failed",
-                    verified=False,
-                    restored=list(plan.expected),
-                )
-            else:
-                success += 1
-                item.result = "submitted"
-                audit.event(
-                    "undo_result",
-                    platform=adapter.key,
-                    project_id=project_id,
-                    release_id=release_id,
-                    result="submitted",
-                    verified=None,
-                    restored=list(plan.expected),
-                )
+    for adapter, (value, error) in zip(order, results):
+        if error is not None:
+            message = _describe_error(error)
+            audit.event("error", platform=adapter.key, error=message)
+            print(f"[{adapter.title}] {message}", file=sys.stderr)
+            stats.append((adapter.title, 0, 1))
+            continue
+        success, failed = value
         stats.append((adapter.title, success, failed))
-        audit.event(
-            "platform_stats", platform=adapter.key, success=success, failed=failed
-        )
 
     print(
         t(
