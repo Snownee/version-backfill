@@ -11,14 +11,19 @@ it.
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-13
+
 ### Changed
 
 - The release workflow publishes through a draft release: the sdist and wheel are attached
   to a draft and the draft is then published, so the published release is complete before
-  it becomes immutable. Re-running the workflow for an already-published immutable release
-  updates only the notes, because its assets can no longer be replaced — rebuild a new
-  version instead. Releases published before immutability was enabled stay mutable and are
-  still overwritten on a re-run.
+  the repository's immutable-releases policy locks its assets and tag. Re-running the
+  workflow for an already-published immutable release updates only the notes, because its
+  assets can no longer be replaced — cut a new version instead. Releases published before
+  immutability was enabled stay mutable and are still overwritten on a re-run.
+- A tag whose name does not match `src/version_backfill/_version.py` now fails before
+  anything is built: a release that went out with the wrong version in its metadata could
+  not be corrected once it was immutable.
 
 ## [0.12.0] - 2026-12-11
 

@@ -60,6 +60,23 @@ jobs:
         with:
           python-version: "3.12"
 
+      # 不可变的发布一旦出错无法补救：tag 名和 wheel 里的版本号必须一致，所以先拦下。
+      - name: Check the tag matches the package version
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import sys
+
+          tag = os.environ["TAG"]
+          text = open("src/version_backfill/_version.py", encoding="utf-8").read()
+          version = re.search(r'__version__\s*=\s*"([^"]+)"', text).group(1)
+          expected = tag[1:] if tag.startswith("v") else tag
+          if version != expected:
+              sys.exit(f"{tag} does not match _version.py ({version})")
+          print(f"{tag} -> {version}")
+          PY
+
       - name: Build sdist and wheel
         run: |
           python -m pip install --upgrade pip build
