@@ -11,6 +11,15 @@ it.
 
 ## [Unreleased]
 
+### Changed
+
+- The release workflow publishes through a draft release: the sdist and wheel are attached
+  to a draft and the draft is then published, so the published release is complete before
+  it becomes immutable. Re-running the workflow for an already-published immutable release
+  updates only the notes, because its assets can no longer be replaced — rebuild a new
+  version instead. Releases published before immutability was enabled stay mutable and are
+  still overwritten on a re-run.
+
 ## [0.12.0] - 2026-12-11
 
 ### Added

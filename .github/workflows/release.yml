@@ -97,7 +97,11 @@ jobs:
               handle.write(notes)
           PY
 
-      # 重跑时不重复建 release：已存在就更新说明、覆盖资产。
+      # 开启 release immutability 以后，release 一旦 publish，资产和 tag 就锁死了；
+      # 只有标题、说明、prerelease / latest 标记还能改。所以新发布走 draft：
+      # 先把 sdist/wheel 挂齐，再 publish，锁的全是完整的一套。
+      # 重跑时：已发布且不可变 → 只更新说明（资产错了只能换新版本）；
+      # 开启不可变之前发布的历史 release 仍然是可变的，保持原来的覆盖行为。
       - name: Publish
         run: |
           if [[ "$TAG" == *-* ]]; then
@@ -105,10 +109,36 @@ jobs:
           else
             FLAGS=()
           fi
+
+          exists=false
+          draft=false
+          immutable=false
           if gh release view "$TAG" >/dev/null 2>&1; then
+            exists=true
+            # 一次 REST 调用同时取 draft / immutable：不依赖 gh 的 --json 字段。
+            state=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+              --jq '"\(.draft) \(.immutable // false)"')
+            draft=${state% *}
+            immutable=${state#* }
+          fi
+
+          if [[ $exists == true && $immutable == true ]]; then
+            echo "::notice::$TAG is already published and immutable; updating the notes only."
+            gh release edit "$TAG" --notes-file release-notes.md "${FLAGS[@]}"
+            exit 0
+          fi
+
+          if [[ $exists == true && $draft == false ]]; then
             gh release edit "$TAG" --notes-file release-notes.md "${FLAGS[@]}"
             gh release upload "$TAG" dist/* --clobber
-          else
-            gh release create "$TAG" --verify-tag --title "$TAG" \
-              --notes-file release-notes.md "${FLAGS[@]}" dist/*
+            exit 0
           fi
+
+          if [[ $exists == false ]]; then
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" \
+              --notes-file release-notes.md "${FLAGS[@]}" dist/*
+          else
+            gh release edit "$TAG" --notes-file release-notes.md "${FLAGS[@]}"
+            gh release upload "$TAG" dist/* --clobber
+          fi
+          gh release edit "$TAG" --draft=false
