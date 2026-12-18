@@ -9,10 +9,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import time
 import urllib.parse
 from typing import Any, Iterable, Mapping
 
+from ..browser import BrowserSessionError, open_challenge_session
 from ..http import ApiError, post_multipart, request_json
 from ..i18n import t
 from ..models import CHANNEL_FIELD, Candidate, ChannelState, Project, Query, Release
@@ -68,6 +70,26 @@ def _authors_url(path: str, params: dict) -> str:
     return f"{AUTHORS_BASE}{path}?{query}"
 
 
+def _normalize_cookie(raw: str | None) -> str | None:
+    """把从浏览器复制的 Cookie 头归一成单行值；允许带 ``Cookie:`` 前缀。"""
+    if not raw:
+        return None
+    text = raw.strip()
+    if text.lower().startswith("cookie:"):
+        text = text.split(":", 1)[1].strip()
+    text = " ".join(line.strip() for line in text.splitlines() if line.strip())
+    return text or None
+
+
+def _browser_timeout() -> float:
+    raw = (os.environ.get("CURSEFORGE_BROWSER_TIMEOUT") or "").strip()
+    try:
+        value = float(raw) if raw else 180.0
+    except ValueError:
+        return 180.0
+    return value if value > 0 else 180.0
+
+
 @register
 class CurseForgePlatform(PlatformAdapter):
     key = "curseforge"
@@ -83,6 +105,18 @@ class CurseForgePlatform(PlatformAdapter):
         self.token = resolve_token(
             getattr(args, "curseforge_token_file", None), "CURSE_TOKEN"
         )
+        #: 浏览器通过 Cloudflare 验证后的 Cookie 与 User-Agent。两者要匹配，
+        #: 否则 cf_clearance 不会生效；没有配置时退回普通请求。
+        self.cookie = _normalize_cookie(
+            resolve_token(getattr(args, "curseforge_cookie_file", None), "CURSE_COOKIE")
+        )
+        user_agent = (
+            getattr(args, "curseforge_user_agent", None)
+            or os.environ.get("CURSE_USER_AGENT")
+            or ""
+        )
+        self.user_agent = user_agent.strip() or None
+        self.open_browser = bool(getattr(args, "curseforge_browser", False))
         self.statuses = tuple(
             sorted(int(item) for item in split_values(args.curseforge_statuses))
         )
@@ -121,6 +155,21 @@ class CurseForgePlatform(PlatformAdapter):
             metavar="PATH",
             help=t("curseforge.arg.token_file"),
         )
+        group.add_argument(
+            "--curseforge-cookie-file",
+            metavar="PATH",
+            help=t("curseforge.arg.cookie_file"),
+        )
+        group.add_argument(
+            "--curseforge-user-agent",
+            metavar="UA",
+            help=t("curseforge.arg.user_agent"),
+        )
+        group.add_argument(
+            "--curseforge-browser",
+            action="store_true",
+            help=t("curseforge.arg.browser"),
+        )
 
     @classmethod
     def validate_args(cls, args) -> None:
@@ -139,13 +188,65 @@ class CurseForgePlatform(PlatformAdapter):
                 raise UsageError(
                     t("error.token_file", path=token_file, error=exc)
                 ) from None
+        cookie_file = getattr(args, "curseforge_cookie_file", None)
+        if cookie_file:
+            try:
+                read_token_file(cookie_file)
+            except (OSError, ValueError) as exc:
+                raise UsageError(
+                    t("curseforge.error.cookie_file", path=cookie_file, error=exc)
+                ) from None
 
     def _headers(self) -> dict[str, str]:
-        return {"X-Api-Token": self.token} if self.token else {}
+        headers = {"X-Api-Token": self.token} if self.token else {}
+        if self.cookie:
+            headers["Cookie"] = self.cookie
+        if self.user_agent:
+            headers["User-Agent"] = self.user_agent
+        return headers
+
+    def _session_works(self, cookie: str, user_agent: str) -> bool:
+        """浏览器会话是否已经能通过 Cloudflare；用于轮询验证结果。"""
+        headers = {"Cookie": cookie, "User-Agent": user_agent}
+        if self.token:
+            headers["X-Api-Token"] = self.token
+        try:
+            # 不在这里做挑战重试：轮询本身就是重试，单次请求失败就继续等。
+            request_json(
+                "GET",
+                f"{SITE_BASE}/api/game/versions",
+                headers=headers,
+                challenge_retries=0,
+            )
+            return True
+        except ApiError as exc:
+            if exc.challenge or exc.status in (401, 403):
+                return False
+            raise
 
     def prepare(self) -> str:
         if not self.token:
             raise PlatformError(t("curseforge.error.no_token"))
+        if self.open_browser:
+            print(t("curseforge.browser.opening"), file=sys.stderr, flush=True)
+            try:
+                session = open_challenge_session(
+                    f"{SITE_BASE}/api/game/versions",
+                    self._session_works,
+                    timeout=_browser_timeout(),
+                    on_waiting=lambda: print(
+                        t("curseforge.browser.waiting"),
+                        file=sys.stderr,
+                        flush=True,
+                    ),
+                )
+            except BrowserSessionError as exc:
+                raise PlatformError(
+                    t("curseforge.error.browser_session", error=exc)
+                ) from None
+            self.cookie = session.cookie
+            self.user_agent = session.user_agent
+            print(t("curseforge.browser.ready"), file=sys.stderr, flush=True)
         # 用最小请求验证令牌；同时确认后台接口可用。
         probe = _authors_url(
             "/_api/projects",
@@ -153,14 +254,20 @@ class CurseForgePlatform(PlatformAdapter):
         )
         try:
             request_json("GET", probe, headers=self._headers())
+            versions = request_json(
+                "GET", f"{SITE_BASE}/api/game/versions", headers=self._headers()
+            ) or []
         except ApiError as exc:
+            if exc.challenge:
+                raise PlatformError(
+                    t("curseforge.error.cloudflare_challenge")
+                ) from None
             if exc.status in (401, 403):
                 raise PlatformError(t("curseforge.error.token_rejected")) from None
             raise PlatformError(
                 t("curseforge.error.api_unavailable", error=exc)
             ) from None
 
-        versions = request_json("GET", f"{SITE_BASE}/api/game/versions", headers=self._headers()) or []
         self.by_id = {int(item["id"]): item for item in versions}
         for item in versions:
             self.by_name.setdefault(item["name"], []).append(item)
@@ -256,8 +363,17 @@ class CurseForgePlatform(PlatformAdapter):
                 + [self.by_id[environment_id]["name"] for environment_id in environment_ids]
             )
             note = ""
-            if environment_names:
-                note = f"environment: {'+'.join(environment_names)}"
+            current_id_set = set(current_ids)
+            added_environment_ids = [
+                item
+                for item in dedupe(environment_ids)
+                if item not in current_id_set
+            ]
+            if added_environment_ids:
+                added_names = [
+                    self.by_id[item]["name"] for item in added_environment_ids
+                ]
+                note = f"environment: {'+'.join(added_names)}"
             found.append(
                 Candidate(
                     project=project,
@@ -335,6 +451,10 @@ class CurseForgePlatform(PlatformAdapter):
             if existing:
                 names = sorted({self.by_id[item]["name"] for item in existing})
                 return existing, names
+            # 数据包没有 Client/Server 之分；补上会被 CurseForge 以“invalid game
+            # version ID”拒绝。其它类型仍然按 Modrinth 的 environment 推断。
+            if project.kind == CLASS_SLUGS["datapack"]:
+                return [], []
             names = self._infer_environment(project.slug)
         elif mode == "both":
             names = ["Client", "Server"]

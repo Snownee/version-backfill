@@ -11,6 +11,37 @@ it.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-18
+
+### Added
+
+- `--curseforge-browser` opens an installed Chromium-based browser (Chrome / Edge /
+  Brave / Chromium) with a throwaway profile and a local DevTools port, waits for the
+  user to pass CurseForge's Cloudflare check in the visible window, then reads the
+  cookies and User-Agent over the DevTools protocol and uses that session for the run.
+  The window is closed and the profile removed afterwards; the normal browser profile is
+  never touched. Browser discovery can be overridden with `CURSEFORGE_BROWSER`, and
+  `CURSEFORGE_BROWSER_TIMEOUT` changes the 180-second default wait.
+- `--curseforge-cookie-file PATH` / `CURSE_COOKIE` and `--curseforge-user-agent UA` /
+  `CURSE_USER_AGENT` let a run reuse a browser session that has passed CurseForge's
+  Cloudflare challenge: the `Cookie` header and matching `User-Agent` are sent on the
+  author and site requests. The cookie file is validated like the token files and the
+  cookie value is never logged.
+
+### Fixed
+
+- CurseForge data packs no longer get `Client`/`Server` environment tags added
+  automatically: with the default `auto` policy they have no environment, and CurseForge
+  rejects those IDs for a data pack (`Invalid game version ID ... belongs to an invalid
+  dependency`). The candidate note and the "also adds the environment" notice now only
+  mention an environment that is actually being added, not one that was already present.
+- An intermittent Cloudflare challenge on CurseForge's site API is no longer reported as a
+  rejected `CURSE_TOKEN`. Challenge responses (403/503 with `cf-mitigated: challenge` or
+  the "Just a moment..." page markers) are retried with exponential backoff and jitter in
+  both JSON and multipart requests. `update-file` is retried only for a challenge, never
+  for 5xx or network errors, and a persistent challenge now raises a message explaining
+  the session/network options instead of a token error.
+
 ## [0.12.1] - 2026-12-13
 
 ### Changed

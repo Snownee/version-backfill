@@ -15,6 +15,7 @@ from unittest import mock
 from tests.helpers import make_args, make_query
 
 from version_backfill import i18n
+from version_backfill.browser import BrowserSession, BrowserSessionError
 from version_backfill.http import ApiError
 from version_backfill.models import Candidate, Project, Release
 from version_backfill.platforms.base import PlatformError, UsageError
@@ -53,7 +54,9 @@ ROW = {
 def _adapter(**overrides) -> CurseForgePlatform:
     # 令牌只从环境变量读；测试里显式给一份，避免受开发机上的真实令牌影响。
     with mock.patch.dict(
-        os.environ, {"CURSE_TOKEN": "test-curseforge-token"}, clear=False
+        os.environ,
+        {"CURSE_TOKEN": "test-curseforge-token", "CURSE_COOKIE": "", "CURSE_USER_AGENT": ""},
+        clear=False,
     ):
         adapter = CurseForgePlatform(make_args(**overrides))
     adapter.by_id = {item["id"]: item for item in VERSIONS}
@@ -94,6 +97,13 @@ class ValidateArgsTests(unittest.TestCase):
             )
         self.assertIn("token.txt", str(caught.exception))
 
+    def test_unreadable_cookie_file_is_a_usage_error(self) -> None:
+        with self.assertRaises(UsageError) as caught:
+            CurseForgePlatform.validate_args(
+                make_args(curseforge_cookie_file=os.path.join("nope", "cookie.txt"))
+            )
+        self.assertIn("cookie.txt", str(caught.exception))
+
 
 class PrepareTests(unittest.TestCase):
     def test_missing_token_is_reported(self) -> None:
@@ -110,6 +120,38 @@ class PrepareTests(unittest.TestCase):
         ):
             with self.assertRaises(PlatformError):
                 adapter.prepare()
+
+    def test_cloudflare_challenge_is_not_reported_as_a_token_problem(self) -> None:
+        i18n.set_language("en")
+        self.addCleanup(i18n.set_language, "en")
+        adapter = _adapter()
+        challenge = ApiError(
+            403, "<title>Just a moment...</title>", challenge=True
+        )
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json",
+            side_effect=challenge,
+        ):
+            with self.assertRaises(PlatformError) as caught:
+                adapter.prepare()
+        message = str(caught.exception)
+        self.assertIn("Cloudflare", message)
+        self.assertNotIn("CURSE_TOKEN", message)
+
+    def test_cloudflare_challenge_on_the_version_catalog_is_reported(self) -> None:
+        i18n.set_language("en")
+        self.addCleanup(i18n.set_language, "en")
+        adapter = _adapter()
+        challenge = ApiError(
+            403, "<title>Just a moment...</title>", challenge=True
+        )
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json",
+            side_effect=[[], challenge],
+        ):
+            with self.assertRaises(PlatformError) as caught:
+                adapter.prepare()
+        self.assertIn("Cloudflare", str(caught.exception))
 
     def test_account_description_is_a_token_fingerprint(self) -> None:
         adapter = _adapter()
@@ -137,6 +179,98 @@ class PrepareTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"CURSE_TOKEN": "from-env"}, clear=False):
                 adapter = CurseForgePlatform(make_args(curseforge_token_file=path))
         self.assertEqual(adapter.token, "from-file")
+
+
+class CookieSessionTests(unittest.TestCase):
+    def test_cookie_and_user_agent_are_sent_on_requests(self) -> None:
+        adapter = _adapter(
+            curseforge_cookie_file=None, curseforge_user_agent="Browser/1.0"
+        )
+        adapter.cookie = "cf_clearance=abc; __cf_bm=def"
+        headers = adapter._headers()
+        self.assertEqual(headers["Cookie"], "cf_clearance=abc; __cf_bm=def")
+        self.assertEqual(headers["User-Agent"], "Browser/1.0")
+        self.assertEqual(headers["X-Api-Token"], "test-curseforge-token")
+
+    def test_cookie_file_is_read_and_the_cookie_prefix_is_stripped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "cookie.txt")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("Cookie: cf_clearance=from-file\n")
+            adapter = _adapter(curseforge_cookie_file=path)
+        self.assertEqual(adapter.cookie, "cf_clearance=from-file")
+
+    def test_cookie_environment_variables_are_used_as_fallback(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CURSE_TOKEN": "test-curseforge-token",
+                "CURSE_COOKIE": "cf_clearance=from-env",
+                "CURSE_USER_AGENT": "EnvBrowser/1.0",
+            },
+            clear=False,
+        ):
+            adapter = CurseForgePlatform(make_args())
+        self.assertEqual(adapter.cookie, "cf_clearance=from-env")
+        self.assertEqual(adapter.user_agent, "EnvBrowser/1.0")
+
+    def test_cookie_file_wins_over_the_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "cookie.txt")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("cf_clearance=from-file\n")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "CURSE_TOKEN": "test-curseforge-token",
+                    "CURSE_COOKIE": "cf_clearance=from-env",
+                },
+                clear=False,
+            ):
+                adapter = CurseForgePlatform(make_args(curseforge_cookie_file=path))
+        self.assertEqual(adapter.cookie, "cf_clearance=from-file")
+
+
+class BrowserSessionTests(unittest.TestCase):
+    def test_browser_flag_acquires_and_uses_a_session(self) -> None:
+        adapter = _adapter(curseforge_browser=True)
+        session = BrowserSession(cookie="cf_clearance=abc", user_agent="Browser/1.0")
+        with mock.patch(
+            "version_backfill.platforms.curseforge.open_challenge_session",
+            return_value=session,
+        ) as opened, mock.patch(
+            "version_backfill.platforms.curseforge.request_json",
+            side_effect=[[], []],
+        ), mock.patch("builtins.print"):
+            adapter.prepare()
+        opened.assert_called_once()
+        self.assertTrue(opened.call_args.args[0].endswith("/api/game/versions"))
+        self.assertEqual(adapter.cookie, "cf_clearance=abc")
+        self.assertEqual(adapter.user_agent, "Browser/1.0")
+
+    def test_browser_session_failure_becomes_a_platform_error(self) -> None:
+        i18n.set_language("en")
+        self.addCleanup(i18n.set_language, "en")
+        adapter = _adapter(curseforge_browser=True)
+        with mock.patch(
+            "version_backfill.platforms.curseforge.open_challenge_session",
+            side_effect=BrowserSessionError("boom"),
+        ), mock.patch("builtins.print"):
+            with self.assertRaises(PlatformError) as caught:
+                adapter.prepare()
+        self.assertIn("browser session", str(caught.exception))
+        self.assertIn("boom", str(caught.exception))
+
+    def test_session_probe_does_not_retry_the_challenge(self) -> None:
+        adapter = _adapter()
+        with mock.patch(
+            "version_backfill.platforms.curseforge.request_json",
+            side_effect=ApiError(403, "Just a moment...", challenge=True),
+        ) as probed:
+            self.assertFalse(
+                adapter._session_works("cf_clearance=abc", "Browser/1.0")
+            )
+        self.assertEqual(probed.call_args.kwargs["challenge_retries"], 0)
 
 
 class ProjectsTests(unittest.TestCase):
@@ -201,6 +335,36 @@ class CandidatesTests(unittest.TestCase):
             found = adapter.candidates(PROJECT, make_query())
         self.assertIn(200, dict(found[0].payload)["gameVersions"])
         self.assertNotIn(201, dict(found[0].payload)["gameVersions"])
+
+    def test_existing_environment_is_not_reported_as_an_addition(self) -> None:
+        adapter = _adapter()
+        row = dict(
+            ROW,
+            gameVersions=[
+                {"ID": 100, "Label": "1.21.3", "gameVersionTypeID": 1},
+                {"ID": 300, "Label": "Client", "gameVersionTypeID": ENVIRONMENT_TYPE_ID},
+                {"ID": 301, "Label": "Server", "gameVersionTypeID": ENVIRONMENT_TYPE_ID},
+            ],
+        )
+        with mock.patch.object(adapter, "_project_files", return_value=[row]):
+            found = adapter.candidates(PROJECT, make_query())
+        candidate = found[0]
+        self.assertEqual(
+            dict(candidate.payload),
+            {"fileID": 5001, "gameVersions": [100, 300, 301, 200]},
+        )
+        self.assertEqual(candidate.note, "")
+
+    def test_datapack_does_not_get_an_environment_in_auto_mode(self) -> None:
+        adapter = _adapter()
+        project = replace(PROJECT, kind="data-packs", slug="demo-datapack")
+        with mock.patch.object(adapter, "_project_files", return_value=[dict(ROW)]):
+            found = adapter.candidates(project, make_query())
+        candidate = found[0]
+        self.assertEqual(
+            dict(candidate.payload), {"fileID": 5001, "gameVersions": [100, 200]}
+        )
+        self.assertEqual(candidate.note, "")
 
     def test_records_the_restore_payload(self) -> None:
         adapter = _adapter()
@@ -495,6 +659,17 @@ class ApplyTests(unittest.TestCase):
         self.assertTrue(url.endswith("/api/projects/4242/update-file"))
         self.assertEqual(field, "metadata")
         self.assertEqual(value, {"fileID": 5001, "gameVersions": [100, 200, 300, 301]})
+
+    def test_update_file_uses_the_configured_session_headers(self) -> None:
+        adapter = _adapter(curseforge_user_agent="Browser/1.0")
+        adapter.cookie = "cf_clearance=abc"
+        with mock.patch(
+            "version_backfill.platforms.curseforge.post_multipart", return_value={}
+        ) as patched:
+            adapter.apply(_candidate())
+        headers = patched.call_args.kwargs["headers"]
+        self.assertEqual(headers["Cookie"], "cf_clearance=abc")
+        self.assertEqual(headers["User-Agent"], "Browser/1.0")
 
     def test_missing_environment_error_is_translated(self) -> None:
         adapter = _adapter()

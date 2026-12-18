@@ -32,6 +32,9 @@ def make_args(**overrides) -> argparse.Namespace:
         curseforge_role="owner",
         curseforge_statuses="4",
         curseforge_environment="auto",
+        curseforge_cookie_file=None,
+        curseforge_user_agent=None,
+        curseforge_browser=False,
     )
     values.update(overrides)
     args = argparse.Namespace(**values)

@@ -201,6 +201,24 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "CURSE_TOKEN. The token itself is never accepted as an argument",
         "zh": "从这个文件读作者令牌，优先于 CURSE_TOKEN。令牌本身不接受命令行参数",
     },
+    "curseforge.arg.cookie_file": {
+        "en": "Read a browser's Cookie header (for example cf_clearance=...) from this "
+        "file after passing the Cloudflare challenge; takes precedence over CURSE_COOKIE",
+        "zh": "从这个文件读浏览器通过 Cloudflare 验证后的 Cookie 头（例如 cf_clearance=...），"
+        "优先于 CURSE_COOKIE",
+    },
+    "curseforge.arg.user_agent": {
+        "en": "User-Agent of the browser that produced the cookie; falls back to "
+        "CURSE_USER_AGENT, then the tool's own User-Agent",
+        "zh": "产生该 Cookie 的浏览器的 User-Agent；未指定时用 CURSE_USER_AGENT，再退回"
+        "工具自己的 User-Agent",
+    },
+    "curseforge.arg.browser": {
+        "en": "Open a Chromium-based browser window, wait for you to pass the Cloudflare "
+        "challenge there, and use that session (takes precedence over cookie files)",
+        "zh": "打开一个基于 Chromium 的浏览器窗口，等你在窗口中通过 Cloudflare 验证后使用"
+        "该会话（优先于 Cookie 文件）",
+    },
     "curseforge.arg.statuses": {
         "en": "File status IDs to modify, comma separated (default: 4=Approved)",
         "zh": "要修改的文件状态 ID，逗号分隔（默认 4=Approved）",
@@ -699,6 +717,35 @@ _MESSAGES: dict[str, dict[str, str]] = {
     "curseforge.error.api_unavailable": {
         "en": "The author API is unavailable: {error}",
         "zh": "作者后台接口不可用：{error}",
+    },
+    "curseforge.error.cloudflare_challenge": {
+        "en": "CurseForge is behind a Cloudflare challenge (HTTP 403); this is not a "
+        "token problem. Retry later, change networks, or pass --curseforge-cookie-file "
+        "and --curseforge-user-agent from a browser that passed the challenge",
+        "zh": "CurseForge 被 Cloudflare 人机验证拦截（HTTP 403），这不是令牌问题；可以稍后重试、"
+        "更换网络，或用 --curseforge-cookie-file 与 --curseforge-user-agent 传入已在浏览器中"
+        "通过验证的会话",
+    },
+    "curseforge.error.cookie_file": {
+        "en": "Error: cannot use the cookie file {path}: {error}",
+        "zh": "错误：无法使用 Cookie 文件 {path}：{error}",
+    },
+    "curseforge.error.browser_session": {
+        "en": "Could not obtain a browser session: {error}",
+        "zh": "无法通过浏览器取得会话：{error}",
+    },
+    "curseforge.browser.opening": {
+        "en": "Opening a browser window for CurseForge's Cloudflare check...",
+        "zh": "正在打开浏览器窗口，请完成 CurseForge 的 Cloudflare 验证…",
+    },
+    "curseforge.browser.waiting": {
+        "en": "Waiting for the check in the browser window (it closes automatically "
+        "once passed)...",
+        "zh": "正在等待浏览器窗口中的验证（通过后窗口会自动关闭）…",
+    },
+    "curseforge.browser.ready": {
+        "en": "Cloudflare check passed; browser session captured.",
+        "zh": "Cloudflare 验证已通过，已取得浏览器会话。",
     },
     "curseforge.account": {
         "en": "author token (fingerprint {fingerprint})",

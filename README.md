@@ -118,6 +118,8 @@ no platform is left. The default project type is `mod`; use `--types all` for ev
 | `--lang auto\|en\|zh` | Message language (default `auto`: system locale, English fallback) |
 | `--modrinth-user` / `--modrinth-statuses` / `--modrinth-token-file` | Modrinth only |
 | `--curseforge-role` / `--curseforge-statuses` / `--curseforge-token-file` | CurseForge only |
+| `--curseforge-cookie-file` / `--curseforge-user-agent` | CurseForge only: reuse a browser session that passed Cloudflare (`CURSE_COOKIE` / `CURSE_USER_AGENT` are the environment fallbacks) |
+| `--curseforge-browser` | CurseForge only: open a Chromium-based browser window, let you pass Cloudflare there, and use that session (takes precedence over cookie files) |
 | `--curseforge-environment auto\|preserve\|client\|server\|both` | CurseForge environment policy; with `--set-version-type`, `client` / `server` / `both` are the only values that add an environment to a file that has none |
 
 ### Selecting projects
@@ -265,6 +267,46 @@ or empty file is a usage error (exit code 2) rather than a silently skipped plat
 The tool never logs a token; CurseForge's account line records a short irreversible
 fingerprint instead (so you can tell which token a run used). It also never *asks* for a
 token interactively: a missing token is an error, not a prompt.
+
+### CurseForge behind Cloudflare
+
+CurseForge's website upload API (`minecraft.curseforge.com/api/...`) is sometimes
+answered with a Cloudflare "Just a moment..." challenge instead of the JSON response. This
+is intermittent and is not a token problem: the author backend can be reachable while the
+site API is challenged. The HTTP layer retries challenge responses with exponential
+backoff and jitter (including `update-file`, because a challenge means the write was not
+processed); plain 403s and 5xx write responses are still never retried.
+
+If the challenge persists, reuse a browser session that has passed it:
+
+1. Open `https://minecraft.curseforge.com/api/game/versions` in a browser and let the
+   Cloudflare check finish.
+2. In the browser's developer tools, copy the request's `Cookie` header (for example
+   `cf_clearance=...; __cf_bm=...`) into a file, and note the request's `User-Agent`.
+3. Run with both, so the clearance cookie matches the browser that earned it:
+
+```powershell
+version-backfill --platform curseforge --target 26.4.1 --source 26.4 `
+  --curseforge-cookie-file C:\secrets\curseforge-cookie.txt `
+  --curseforge-user-agent "Mozilla/5.0 (...)"
+```
+
+`--curseforge-cookie-file` wins over `CURSE_COOKIE`, and `--curseforge-user-agent` wins
+over `CURSE_USER_AGENT`. The cookie is never logged; it expires on Cloudflare's schedule,
+so repeat the browser step when it stops working.
+
+Or let the tool open the window itself:
+
+```powershell
+version-backfill --platform curseforge --target 26.4.1 --source 26.4 --curseforge-browser
+```
+
+It starts an installed Chrome, Edge, Brave or Chromium with a **throwaway profile**
+(never the normal browser profile), waits while you pass the check in the visible
+window, reads the cookies and User-Agent over the local DevTools connection, then closes
+the window and deletes the profile. It waits up to `CURSEFORGE_BROWSER_TIMEOUT` seconds
+(default 180); set `CURSEFORGE_BROWSER` if the browser is not found automatically. The
+session is kept in memory only and is never logged.
 
 ## Exit codes
 
